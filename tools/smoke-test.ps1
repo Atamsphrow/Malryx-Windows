@@ -1,4 +1,4 @@
-﻿﻿<#
+﻿<#
   Autotest de Malryx sur un vrai Windows (exécuté par le build GitHub après la compilation).
   1. dist\Malryx.exe --selftest --require-clamav   (exe portable)
   2. le même exe avec un profil utilisateur au nom accentué et non latin (« Тест Hélène ») :
