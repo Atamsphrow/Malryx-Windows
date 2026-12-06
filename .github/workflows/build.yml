@@ -1,10 +1,9 @@
 name: Compiler Malryx
 
 on:
-  workflow_dispatch:        # NEUTRE (copie sur main, découverte GitHub uniquement) :
-                            # le vrai workflow tourne depuis la branche opus-qt-2.3.0.
-                            # Pas de déclenchement par tag ici : un tag v* sur main ne doit
-                            # jamais lancer le build Qt (le code Qt n'est pas sur main).
+  workflow_dispatch:        # bouton « Run workflow » dans l'onglet Actions
+  push:
+    tags: ["v*"]            # git tag v$(cat VERSION) && git push --tags  → release avec l'exe et l'installateur
 
 permissions:
   contents: write
@@ -41,6 +40,24 @@ jobs:
       - name: Compilation (exe portable + installateur)
         shell: pwsh
         run: ./build.ps1 -MirrorRepo "${{ github.repository }}"
+
+      - name: Autotest sur Windows (exe portable + version installée)
+        shell: pwsh
+        run: ./tools/smoke-test.ps1
+
+      - name: Rapports d'autotest
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Autotest
+          path: |
+            autotest/*.json
+            autotest/*.txt
+            autotest/*.log
+            autotest/appdata-*/Malryx/journaux/**
+            autotest/appdata-*/*/*/*/Malryx/journaux/**
+            autotest/clamav-*/**
+          if-no-files-found: ignore
 
       - name: Empreintes
         shell: pwsh
