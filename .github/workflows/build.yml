@@ -4,6 +4,7 @@ on:
   workflow_dispatch:        # bouton « Run workflow » dans l'onglet Actions
   push:
     tags: ["v*"]            # git tag v$(cat VERSION) && git push --tags  → release avec l'exe et l'installateur
+    branches: ["release/v*"]    # ou une branche release/v<VERSION> : tag + release créés seulement si l'autotest réussit
 
 permissions:
   contents: write
@@ -24,7 +25,11 @@ jobs:
           if ($env:GITHUB_REF -like "refs/tags/v*" -and $env:GITHUB_REF_NAME -ne "v$v") {
             throw "Le tag $env:GITHUB_REF_NAME ne correspond pas au fichier VERSION ($v)."
           }
+          if ($env:GITHUB_REF -like "refs/heads/release/*" -and $env:GITHUB_REF_NAME -ne "release/v$v") {
+            throw "La branche $env:GITHUB_REF_NAME ne correspond pas au fichier VERSION ($v)."
+          }
           "Malryx $v"
+          "MALRYX_TAG=v$v" >> $env:GITHUB_ENV
 
       - uses: actions/setup-python@v5
         with:
@@ -75,9 +80,13 @@ jobs:
             dist/*.zip
 
       - name: Release
-        if: startsWith(github.ref, 'refs/tags/')
+        if: startsWith(github.ref, 'refs/tags/') || startsWith(github.ref, 'refs/heads/release/v')
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.MALRYX_TAG }}
+          name: Malryx ${{ env.MALRYX_TAG }}
+          target_commitish: ${{ github.sha }}
+          body_path: RELEASE_NOTES.md
           files: |
             dist/*.exe
             dist/*.txt
