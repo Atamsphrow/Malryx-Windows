@@ -68,9 +68,9 @@ Chaque fichier du miroir est vérifié par SHA-256. Les bases ClamAV portent en 
 ## Obtenir Malryx.exe
 
 ### Option A : GitHub Actions (aucune installation sur ton PC)
-1. Ce code vit sur la branche **`opus-qt-3.0.2`** du dépôt **public** `Atamsphrow/Malryx-Windows` (branche d'essai de la réécriture Qt, séparée du `main` Flutter). Le dépôt doit être public pour que l'application télécharge les signatures sans authentification :
+1. Ce code vit sur la branche **`opus-qt-3.0.3`** du dépôt **public** `Atamsphrow/Malryx-Windows` (branche d'essai de la réécriture Qt, séparée du `main` Flutter). Le dépôt doit être public pour que l'application télécharge les signatures sans authentification :
    ```bash
-   git clone --branch opus-qt-3.0.2 https://github.com/Atamsphrow/Malryx-Windows.git
+   git clone --branch opus-qt-3.0.3 https://github.com/Atamsphrow/Malryx-Windows.git
    ```
    Ne jamais pousser ce code vers `Atamsphrow/Malryx` (dépôt Linux, autre projet).
 2. **Clé de signature des packs** : `python tools/gen_pack_key.py`, committe `malryx/pack_pubkey.txt`, puis ajoute le secret `MALRYX_PACK_KEY` (voir plus bas).
@@ -123,6 +123,28 @@ Azure Artifact Signing (environ 10 $/mois) n'accepte pour l'instant les particul
 - **Premier lancement :** les bases embarquées sont copiées dans `%LOCALAPPDATA%\\Malryx` (environ 230 Mo, quelques secondes). Aucune connexion n'est nécessaire.
 - **SmartScreen et Defender** peuvent avertir sur un exe non signé, surtout s'il suspend des processus et modifie le fichier hosts. L'installateur est en général moins signalé que l'exe portable. Voir la section « Signature ».
 
+## Droits administrateur
+
+Malryx fonctionne en utilisateur standard. Quand Windows refuse une suppression (Program Files, dossiers de Windows, fichiers
+d'un autre compte), Malryx fait afficher la demande d'autorisation de Windows, **une seule fois par lot**, et seule cette action
+s'exécute en administrateur (`malryx/elevate.py`). Si vous refusez, rien n'est supprimé et la raison est affichée. Les dossiers
+vitaux (Windows, Program Files, profils) sont toujours refusés pour la Corbeille et le destructeur, même en administrateur.
+
+## Désinstallation
+Paramètres Windows → Applications → Malryx → Désinstaller. **Il ne reste rien de Malryx sur le PC**, pour tous les comptes Windows :
+
+| Élément | Ce que fait la désinstallation |
+|---|---|
+| Programme, raccourcis, démarrage automatique, clic droit de l'Explorateur | Supprimés |
+| `%LOCALAPPDATA%\Malryx` (réglages, historique, signatures, ClamAV, **quarantaine**) et dossiers de secours (`C:\ProgramData\Malryx`, `C:\MalryxData`) | Supprimés. S'il reste des fichiers en quarantaine, une confirmation est demandée avant |
+| Fichiers-appâts cachés (Documents, Bureau, Images, Téléchargements), rapports de diagnostic du Bureau, fichiers temporaires | Supprimés |
+| Fichier hosts | Seul le bloc ajouté par la protection Web est retiré |
+| Réglages de confidentialité et de télémétrie | Valeurs d'origine rétablies |
+| Programmes que tu avais retirés du démarrage | Rendus à Windows, toujours **désactivés** (Gestionnaire des tâches → Démarrage). Ceux bloqués comme malveillants ne sont pas remis |
+| Pilote noyau et son certificat de test | Supprimés. Le mode test de Windows reste actif : `bcdedit /set testsigning off` puis redémarrage pour l'enlever |
+
+Avec l'exe portable : `Malryx.exe --uninstall-cleanup` dans un terminal **administrateur**, puis supprime l'exe.
+
 ## En cas de problème
 - **L'application ne démarre pas :** depuis la version 3.0.1, Malryx ne se ferme plus sans explication. Une fenêtre indique l'erreur et l'emplacement du rapport (`%LOCALAPPDATA%\\Malryx\\journaux\\plantage-….txt`).
 - **Menu Démarrer → « Malryx – Diagnostic »** (ou `Malryx.exe --diagnostic`) : vérifie les fichiers embarqués, les modules, ClamAV et ADB, lance un autotest complet de l'application et enregistre un rapport sur le Bureau. Envoie ce fichier pour obtenir de l'aide.
@@ -171,6 +193,7 @@ malryx/
   netfetch.py / sigupdate.py téléchargements avec repli DNS-over-HTTPS (verrou hors ligne) / mise à jour en ligne
   network.py                 politique réseau : hors ligne par défaut, en ligne seulement en Wi-Fi (API WLAN)
   packs.py                   packs de signatures hors ligne : import (clé USB), export, vérification Ed25519
+  uninstall.py               désinstallation complète (données, registre, hosts, pilote, réglages Windows)
   settings.py / paths.py     réglages JSON, ressources embarquées, dossier %LOCALAPPDATA%\Malryx
   gui/                       interface PySide6 (Qt) : 11 pages, zone de notification, dialogues
 rules/base.yar               règles YARA intégrées

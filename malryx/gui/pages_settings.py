@@ -130,7 +130,7 @@ class SettingsPage(Page):
         r.addWidget(btn("Recharger les règles", "refresh", slot=self._reload))
         r.addStretch()
         c.lay.addLayout(r)
-        self.sig_info = label("", muted=True)
+        self.sig_info = label("", muted=True, wrap=True)
         c.lay.addWidget(self.sig_info)
         self.body.addWidget(c)
 

@@ -6,13 +6,13 @@ from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (QCheckBox, QHBoxLayout, QPlainTextEdit, QTabWidget, QVBoxLayout, QWidget,
                                QTableWidgetItem)
 
-from .. import audit, cleaner, history, quarantine, winsys
+from .. import audit, cleaner, history, treat, winsys
 from ..engine import MALWARE, SUSPECT
 from ..paths import data_dir
-from .common import Page, btn, confirm, info
+from .common import Page, btn, confirm, info, offer_admin
 from .theme import C, icon
 from .widgets import Card, Table, icon_label, label
-from .workers import FuncWorker
+from .workers import FuncWorker, TaskWorker
 
 
 class Gauge(QWidget):
@@ -235,7 +235,7 @@ class ToolsPage(Page):
     def _procs(self):
         w, v = self._box()
         top = QHBoxLayout()
-        self.p_info = label("", muted=True); top.addWidget(self.p_info, 1)
+        self.p_info = label("", muted=True); v.addWidget(self.p_info); top.addStretch()
         top.addWidget(btn("Actualiser", "refresh", slot=self._load_procs))
         top.addWidget(btn("Analyser tout", "search", slot=self._scan_procs))
         top.addWidget(btn("Ouvrir l'emplacement", "folder", slot=self._proc_loc))
@@ -293,14 +293,27 @@ class ToolsPage(Page):
         names = ", ".join(p["name"] for _, p in sel)
         if not confirm(self, "Arrêter", f"Arrêter {names} ?\nLes données non enregistrées seront perdues.", "Arrêter", True):
             return
+        bad, denied = {}, []
         for r, p in sel:
             res = self.p_table.item(r, 5).data(Qt.UserRole) if self.p_table.item(r, 5) else None
-            winsys.kill_pid(p["pid"])
-            if res and res.get("verdict") == MALWARE and confirm(self, "Quarantaine", f"Mettre {p['exe']} en quarantaine ?", "Oui"):
-                try:
-                    quarantine.quarantine(p["exe"], res); history.add("Processus", res, "arrêté + quarantaine")
-                except OSError as e:
-                    info(self, "Quarantaine", str(e))
+            if res and res.get("verdict") == MALWARE:
+                bad[p["exe"]] = res
+            if not winsys.kill_pid(p["pid"]) and winsys.pid_running(p["pid"]) and p["exe"] not in bad:
+                denied.append(p["name"])
+        self._load_procs()
+        if denied:
+            offer_admin(self, "Arrêter", "Windows a refusé l'arrêt de : " + ", ".join(denied[:8]) + ".")
+        if bad and confirm(self, "Quarantaine", "Mettre en quarantaine ?\n" + "\n".join(bad), "Oui"):
+            self._qw = TaskWorker(treat.neutralize, list(bad.values()))
+            self._qw.result.connect(self._treated); self._qw.start()
+
+    def _treated(self, res):
+        if isinstance(res, Exception):
+            info(self, "Quarantaine", str(res)); return
+        for r, action, _ in res:
+            if action:
+                history.add("Processus", r, "arrêté + quarantaine")
+        info(self, "Quarantaine", treat.summary(res))
         self._load_procs()
 
     # ---------- journal ----------
