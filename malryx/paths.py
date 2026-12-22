@@ -259,6 +259,27 @@ def restore_embedded_clamav_db(db_dir=None, log=lambda m: None):
     return ok
 
 
+def _norm(p):
+    try:
+        return os.path.normcase(os.path.realpath(str(p)))
+    except (OSError, ValueError):
+        return os.path.normcase(str(p))
+
+
+def is_own_executable(path):
+    """Vrai si `path` est un programme de Malryx (lui-même, clamd, freshclam, adb).
+    Comparaison sur le chemin COMPLET : un malware nommé « clamd.exe » ailleurs sur le disque n'est pas épargné."""
+    if not path:
+        return False
+    ext = ".exe" if IS_WIN else ""
+    own = [Path(sys.executable)] if FROZEN else []
+    for sub, names in (("clamav", ("clamd", "freshclam")), ("adb", ("adb",))):
+        for home in {clam_home(), data_dir()}:
+            own += [home / "bin" / sub / (n + ext) for n in names]
+        own += [resource("vendor", sub) / (n + ext) for n in names]
+    return _norm(path) in {_norm(o) for o in own}
+
+
 def find_tool(name, sub):
     """Cherche d'abord la version embarquée, puis le PATH."""
     exe = name + (".exe" if IS_WIN else "")

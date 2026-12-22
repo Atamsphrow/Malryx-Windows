@@ -315,6 +315,32 @@ def is_ssd(path):
     return any(str(r) in ("SSD", "4") for r in rows)
 
 
+def _left(paths):
+    return [f for p in paths for f in ([os.path.join(dp, x) for dp, _, fs in os.walk(p) for x in fs]
+                                       if os.path.isdir(p) else [str(p)] if os.path.lexists(p) else [])]
+
+
+def shred_all(paths, passes=1, progress=None):
+    """shred(), puis une demande d'autorisation unique pour les fichiers protégés. Renvoie (fichiers, erreurs)."""
+    from . import elevate
+    done, errors = shred(paths, passes, progress)
+    denied = [p for p in paths if os.path.lexists(p) and elevate.needs_admin(p)] if elevate.available() else []
+    if denied:
+        if progress:
+            progress("Autorisation administrateur demandée par Windows…")
+        before, reason = _left(denied), "accès refusé, même en administrateur"
+        try:
+            elevate.run("shred", paths=[str(p) for p in denied], passes=passes)
+        except elevate.Cancelled:
+            reason = "autorisation administrateur refusée"
+        except OSError as e:
+            reason = str(e)
+        after = _left(denied)
+        done += max(0, len(before) - len(after))
+        errors = [e for e in errors if not any(e.startswith(f + " (") for f in before)] + [f"{f} ({reason})" for f in after]
+    return done, errors
+
+
 def shred(paths, passes=1, progress=None):
     """Écrase le contenu (données aléatoires), renomme, tronque puis supprime. Renvoie (fichiers, erreurs)."""
     files = []
@@ -330,6 +356,8 @@ def shred(paths, passes=1, progress=None):
             progress(f"Destruction {i + 1}/{len(files)} : {f.name}")
         try:
             size = f.stat().st_size
+            if not os.access(f, os.W_OK):
+                os.chmod(f, 0o600)          # attribut « lecture seule »
             with open(f, "r+b", buffering=0) as fh:
                 for _ in range(max(1, passes)):
                     fh.seek(0)

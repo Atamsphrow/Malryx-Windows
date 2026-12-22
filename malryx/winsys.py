@@ -117,14 +117,24 @@ def running_executables():
 def kill_process(exe_path):
     if psutil is None:
         return 0
-    n = 0
+    killed = []
     for p in psutil.process_iter(["exe"]):
         try:
             if p.info["exe"] and os.path.normcase(p.info["exe"]) == os.path.normcase(exe_path):
-                p.kill(); n += 1
+                p.kill(); killed.append(p)
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
-    return n
+    wait_exit(killed)
+    return len(killed)
+
+
+def wait_exit(procs, timeout=5):
+    """Attend la fin réelle des processus tués : tant qu'un programme n'est pas terminé, Windows verrouille son
+    .exe et la mise en quarantaine échoue (« [WinError 5] Accès refusé »)."""
+    try:
+        psutil.wait_procs(procs, timeout=timeout)
+    except (psutil.Error, OSError):
+        pass
 
 
 def removable_drives():
@@ -307,8 +317,13 @@ def set_startup_item(item, enable):
         else:
             with winreg.CreateKey(winreg.HKEY_CURRENT_USER, bk) as k:
                 winreg.SetValueEx(k, item["name"], 0, winreg.REG_SZ, item["command"])
-            with winreg.OpenKey(hive, item.get("key", _RUN), 0, winreg.KEY_SET_VALUE) as k:
-                winreg.DeleteValue(k, item["name"])
+            try:
+                with winreg.OpenKey(hive, item.get("key", _RUN), 0, winreg.KEY_SET_VALUE) as k:
+                    winreg.DeleteValue(k, item["name"])
+            except OSError:         # refusé : sans cela l'élément apparaîtrait en double (activé ET désactivé)
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, bk, 0, winreg.KEY_SET_VALUE) as k:
+                    winreg.DeleteValue(k, item["name"])
+                raise
         return True
     if item["kind"] == "folder":
         disabled_dir = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Malryx" / "demarrage_desactive"
@@ -318,7 +333,12 @@ def set_startup_item(item, enable):
             dest = Path(os.environ.get("APPDATA", "")) / r"Microsoft\Windows\Start Menu\Programs\Startup" / src.name
         else:
             dest = disabled_dir / src.name
-        shutil.move(str(src), str(dest))
+        try:
+            shutil.move(str(src), str(dest))
+        except OSError:             # copié mais original non supprimable : on retire la copie
+            if src.exists() and dest.exists():
+                dest.unlink()
+            raise
         return True
     if item["kind"] == "task":
         flag = "/ENABLE" if enable else "/DISABLE"
@@ -327,6 +347,23 @@ def set_startup_item(item, enable):
                            creationflags=0x08000000)
         return r.returncode == 0
     return False
+
+
+def blocked_file():
+    return Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Malryx" / "demarrage_bloque.json"
+
+
+def mark_blocked(item):
+    """Retient qu'un élément a été retiré du démarrage parce qu'il est MALVEILLANT (et non par choix de l'utilisateur) :
+    la désinstallation rend à Windows les éléments désactivés par l'utilisateur, jamais ceux-là."""
+    import json
+    f = blocked_file()
+    try:
+        names = json.loads(f.read_text(encoding="utf-8")) if f.exists() else []
+        f.write_text(json.dumps(sorted({*names, Path(item["command"]).name if item["kind"] == "folder" else item["name"]}),
+                                ensure_ascii=False), encoding="utf-8")
+    except (OSError, ValueError):
+        pass
 
 
 def startup_snapshot():
@@ -431,10 +468,16 @@ def kill_pid(pid):
     if psutil is None:
         return False
     try:
-        psutil.Process(pid).kill()
+        p = psutil.Process(pid)
+        p.kill()
+        wait_exit([p])
         return True
     except (psutil.NoSuchProcess, psutil.AccessDenied):
         return False
+
+
+def pid_running(pid):
+    return psutil is not None and psutil.pid_exists(pid)
 
 
 def open_location(path):
