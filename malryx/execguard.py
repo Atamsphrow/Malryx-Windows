@@ -18,7 +18,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import quarantine
+from . import quarantine, winsys
 from .engine import MALWARE, SUSPECT
 from .paths import IS_WIN
 
@@ -145,14 +145,14 @@ class ExecGuard:
         if not killed_before_start and psutil:
             try:
                 p = psutil.Process(pid)
-                for c in p.children(recursive=True):
+                procs = p.children(recursive=True) + [p]
+                for c in procs:
                     c.kill()
-                p.kill()
+                winsys.wait_exit(procs, 3)
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 pass
         if self.settings["auto_quarantine"] and not res.get("behavior") and res.get("path") and os.path.isfile(res["path"]):
             try:
-                time.sleep(0.2)
                 quarantine.quarantine(res["path"], res)
                 action += " + quarantaine"
             except OSError:

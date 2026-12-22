@@ -5,6 +5,7 @@
      reproduit les PC dont le nom d'utilisateur empêchait ClamAV de démarrer
   3. installation silencieuse de dist\Malryx-Setup.exe, puis Malryx.exe --selftest (version installée)
   4. rapport de diagnostic de la version installée (ClamAV testé à part, sans l'interface)
+  5. désinstallation silencieuse : aucune trace de Malryx ne doit rester (données, registre, fichiers-appâts, hosts)
   Échec du build si l'application plante, si une page ne s'affiche pas, si une fonction système lève une
   erreur, si la détection / la quarantaine chiffrée échoue, ou si ClamAV ne démarre pas, ne détecte pas le
   fichier de test EICAR, a une base embarquée abîmée ou une DLL qui n'est pas livrée avec lui.
@@ -124,6 +125,37 @@ if (Test-Path "$root\dist\Malryx-Setup.exe") {
             $i = 0..($txt.Count - 1) | Where-Object { $txt[$_] -like "== ClamAV ==*" } | Select-Object -First 1
             if ($null -ne $i) { $txt[$i..([Math]::Min($i + 16, $txt.Count - 1))] | ForEach-Object { Write-Host $_ } }
         }
+
+        # 5. désinstallation : on ajoute les traces que laisse un usage normal, puis on vérifie qu'il ne reste rien
+        Write-Host "`n==> Désinstallation" -ForegroundColor Cyan
+        $data = Join-Path $env:LOCALAPPDATA "Malryx"
+        $docs = Join-Path $env:USERPROFILE "Documents"
+        New-Item -ItemType Directory -Force -Path $docs, "$data\quarantaine", "$env:ProgramData\Malryx\u0123456789" | Out-Null
+        $canary = Join-Path $docs "!_Malryx_Factures_2024.docx"
+        Set-Content -LiteralPath $canary -Value "appât"
+        (Get-Item -LiteralPath $canary -Force).Attributes = "Hidden, System"
+        Set-Content "$data\quarantaine\test.qtn" "x"
+        $hosts = "$env:SystemRoot\System32\drivers\etc\hosts"
+        $before = (Get-Content $hosts -Raw).TrimEnd()
+        Add-Content $hosts "`r`n# >>> Malryx Protection Web >>>`r`n0.0.0.0 exemple-malveillant.test`r`n# <<< Malryx Protection Web <<<"
+        $run = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+        if (-not (Test-Path $run)) { New-Item $run -Force | Out-Null }
+        Set-ItemProperty $run "Malryx" "`"$inst\Malryx.exe`" --minimized"
+        New-Item "HKCU:\Software\Classes\Drive\shell\Malryx\command" -Force | Out-Null
+        New-Item "HKCU:\Software\Malryx\DisabledAutoruns\HKCU" -Force | Out-Null
+        Set-ItemProperty "HKCU:\Software\Malryx\DisabledAutoruns\HKCU" "MalryxTestAppli" "C:\Windows\notepad.exe"
+
+        $p = Start-Process "$inst\unins000.exe" -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
+            "/LOG=`"$out\desinstallation.log`"") -PassThru -Wait
+        # le désinstallateur continue depuis une copie temporaire : on attend la fin réelle
+        for ($i = 0; $i -lt 60 -and (Test-Path "$inst\unins000.exe"); $i++) { Start-Sleep 1 }
+        $left = @($inst, $data, $canary, "$env:ProgramData\Malryx", "HKCU:\Software\Malryx",
+                  "HKCU:\Software\Classes\Drive\shell\Malryx") | Where-Object { Test-Path -LiteralPath $_ }
+        if ((Get-ItemProperty $run).Malryx) { $left += "Run\Malryx" }
+        if ((Get-Content $hosts -Raw).TrimEnd() -ne $before) { $left += "fichier hosts" }
+        if ((Get-ItemProperty $run).MalryxTestAppli -ne "C:\Windows\notepad.exe") { $left += "élément de démarrage de l'utilisateur perdu" }
+        Remove-ItemProperty $run "MalryxTestAppli" -ErrorAction SilentlyContinue
+        if ($left) { $failed += "désinstallation incomplète : $($left -join ', ')" } else { Write-Host "Aucune trace restante." -ForegroundColor Green }
     }
 }
 

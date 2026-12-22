@@ -55,6 +55,59 @@ Root: HKCU; Subkey: "Software\Classes\Directory\shell\Malryx\command"; ValueType
 [Run]
 Filename: "{app}\Malryx.exe"; Description: "Lancer Malryx"; Flags: nowait postinstall skipifsilent
 
-[UninstallRun]
-Filename: "{sys}\taskkill.exe"; Parameters: "/IM Malryx.exe /F"; Flags: runhidden; RunOnceId: "StopMalryx"
-Filename: "{sys}\taskkill.exe"; Parameters: "/IM clamd.exe /F"; Flags: runhidden; RunOnceId: "StopClamd"
+[UninstallDelete]
+Type: filesandordirs; Name: "{app}\_internal"
+
+[Code]
+// Désinstallation complète. Le gros du travail est fait par Malryx lui-même (malryx/uninstall.py), lancé AVANT la
+// suppression du programme : données, fichiers-appâts, registre, fichier hosts, pilote, réglages Windows modifiés.
+var
+  RebootNeeded: Boolean;
+
+function HasQuarantine: Boolean;
+var
+  F: TFindRec;
+begin
+  Result := FindFirst(ExpandConstant('{localappdata}\Malryx\quarantaine\*.qtn'), F);
+  if Result then FindClose(F);
+end;
+
+function InitializeUninstall: Boolean;
+begin
+  Result := True;
+  if HasQuarantine then
+    Result := SuppressibleMsgBox('Des fichiers sont encore en quarantaine. La désinstallation les supprimera DÉFINITIVEMENT, ' +
+      'avec les réglages et l''historique de Malryx.' + #13#10#13#10 + 'Pour en récupérer un, répondez Non, puis ouvrez ' +
+      'Malryx → Historique → Quarantaine → Restaurer.' + #13#10#13#10 + 'Continuer ?',
+      mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDYES) = IDYES;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Code: Integer;
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    if not Exec(ExpandConstant('{app}\Malryx.exe'), '--uninstall-cleanup --yes', '', SW_HIDE, ewWaitUntilTerminated, Code) then
+      Code := -1;
+    Log(Format('Nettoyage de Malryx : code %d', [Code]));
+    RebootNeeded := Code = 2;
+    // secours : Malryx resté ouvert verrouillerait ses propres fichiers
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM Malryx.exe /F', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  end;
+  if CurUninstallStep = usPostUninstall then
+  begin
+    // secours si Malryx.exe n'a pas pu s'exécuter (fichier abîmé ou bloqué) : l'essentiel est supprimé quand même
+    DelTree(ExpandConstant('{localappdata}\Malryx'), True, True, True);
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Malryx');
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\*\shell\Malryx');
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\Directory\shell\Malryx');
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\Drive\shell\Malryx');
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Malryx');
+  end;
+end;
+
+function UninstallNeedRestart: Boolean;
+begin
+  Result := RebootNeeded;
+end;

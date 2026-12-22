@@ -3,6 +3,8 @@ from PySide6.QtCore import QByteArray, QRectF, Qt
 from PySide6.QtGui import QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 
+from ..paths import resource
+
 C = {
     "bg": "#0d1017", "side": "#11151d", "card": "#171c26", "card2": "#1d2330", "border": "#252c3a",
     "text": "#e7eaf0", "muted": "#8a93a6", "accent": "#4f8cff", "accent2": "#3a6fd8",
@@ -72,6 +74,8 @@ def icon(name, color=C["text"], size=20):
     return ic
 
 
+CHECK = resource("assets", "check.svg").as_posix()      # coche blanche des cases (Qt n'en dessine plus dès qu'un style est donné)
+
 QSS = f"""
 * {{ font-family: "Segoe UI Variable", "Segoe UI", "Inter", "Noto Sans", sans-serif; font-size: 10pt; color: {C['text']}; }}
 QMainWindow, #Root {{ background: {C['bg']}; }}
@@ -95,7 +99,7 @@ QPushButton:pressed {{ background: {C['border']}; }}
 QPushButton:disabled {{ color: {C['muted']}; background: {C['card']}; }}
 QPushButton#Primary {{ background: {C['accent']}; border: none; color: white; }}
 QPushButton#Primary:hover {{ background: {C['accent2']}; }}
-QPushButton#Small {{ padding: 3px 12px; font-size: 9pt; margin: 3px; }}
+QPushButton#Small {{ padding: 1px 12px; font-size: 9pt; margin: 0; border-color: {C['muted']}; }}
 QPushButton#Danger {{ background: transparent; border: 1px solid {C['bad']}; color: {C['bad']}; }}
 QPushButton#Danger:hover {{ background: {C['bad']}; color: white; }}
 QPushButton#Big {{ padding: 16px; font-size: 10.5pt; text-align: left; border-radius: 12px; background: {C['card']}; }}
@@ -108,6 +112,7 @@ QPlainTextEdit {{ font-family: "Cascadia Mono", "Consolas", "DejaVu Sans Mono", 
 QTableWidget {{ background: {C['card']}; border: 1px solid {C['border']}; border-radius: 12px; gridline-color: transparent;
     alternate-background-color: {C['card2']}; selection-background-color: #2b3a5c; }}
 QTableWidget::item {{ padding: 6px; border: none; }}
+QTreeWidget::item {{ padding: 4px 2px; }}
 QHeaderView::section {{ background: {C['card']}; color: {C['muted']}; border: none; border-bottom: 1px solid {C['border']};
     padding: 8px 6px; font-weight: 700; font-size: 8.5pt; text-transform: uppercase; }}
 QTableCornerButton::section {{ background: {C['card']}; border: none; }}
@@ -123,8 +128,12 @@ QScrollBar::handle:horizontal {{ background: {C['border']}; border-radius: 4px; 
 QScrollBar::add-line, QScrollBar::sub-line {{ width: 0; height: 0; }}
 QScrollBar::add-page, QScrollBar::sub-page {{ background: none; }}
 QCheckBox {{ spacing: 8px; }}
-QCheckBox::indicator {{ width: 18px; height: 18px; border-radius: 5px; border: 1px solid {C['border']}; background: {C['bg']}; }}
+QCheckBox::indicator {{ width: 18px; height: 18px; border-radius: 5px; border: 1px solid {C['muted']}; background: {C['bg']}; }}
 QCheckBox::indicator:checked {{ background: {C['accent']}; border-color: {C['accent']}; }}
+QTableWidget::indicator, QTreeWidget::indicator {{ width: 15px; height: 15px; border-radius: 4px; border: 1px solid {C['muted']}; background: {C['bg']}; }}
+QTableWidget::indicator:hover, QTreeWidget::indicator:hover, QCheckBox::indicator:hover {{ border-color: {C['accent']}; }}
+QTableWidget::indicator:checked, QTreeWidget::indicator:checked, QCheckBox::indicator:checked {{ background: {C['accent']}; border-color: {C['accent']}; image: url("{CHECK}"); }}
+QTableWidget::indicator:disabled {{ border-color: {C['border']}; }}
 QToolTip {{ background: {C['card2']}; color: {C['text']}; border: 1px solid {C['border']}; padding: 6px; border-radius: 6px; }}
 QMenu {{ background: {C['card2']}; border: 1px solid {C['border']}; padding: 6px; border-radius: 8px; }}
 QMenu::item {{ padding: 7px 22px; border-radius: 6px; }}

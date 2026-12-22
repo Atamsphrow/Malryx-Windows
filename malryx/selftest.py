@@ -26,8 +26,8 @@ from .paths import FROZEN, IS_WIN, VERSION, data_dir, find_tool, resource
 
 MODULES = ["shiboken6", "PySide6.QtCore", "PySide6.QtGui", "PySide6.QtWidgets", "PySide6.QtSvg", "PySide6.QtNetwork",
            "yara", "cryptography.hazmat.primitives.ciphers.aead", "psutil", "watchdog.observers",
-           "malryx.clamav", "malryx.pecheck"]
-FILES = ["VERSION", "hashes.txt", "rules/base.yar", "assets/malryx.ico",
+           "malryx.clamav", "malryx.pecheck", "malryx.elevate", "malryx.treat"]
+FILES = ["VERSION", "hashes.txt", "rules/base.yar", "assets/malryx.ico", "assets/check.svg",
          "vendor/clamav/clamd.exe", "vendor/clamav/freshclam.exe", "vendor/clamav/libclamav.dll",
          "vendor/clamav-db/main.cvd", "vendor/clamav-db/daily.cvd", "vendor/adb/adb.exe",
          "signatures/malryx-hashes.bin", "signatures/manifest.json"]

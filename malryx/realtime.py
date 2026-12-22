@@ -138,7 +138,7 @@ class RealTimeProtection:
                     quarantine.quarantine(path, res)
                     action = "mis en quarantaine" + (f", {killed} processus arrêté(s)" if killed else "")
                 except OSError as e:
-                    action = f"quarantaine impossible ({e})"
+                    action = f"quarantaine impossible ({quarantine.explain(e)})"
             self.settings.bump("threats")
             res["action"] = action
             self.emit("threat", res)
@@ -214,7 +214,7 @@ class RealTimeProtection:
                 continue
             from .android import scan_app
             acc = self.android.accessibility_services(s)
-            with tempfile.TemporaryDirectory(prefix="tg_") as tmp:
+            with tempfile.TemporaryDirectory(prefix="malryx_") as tmp:
                 for p in new:
                     if self.stop_evt.is_set():
                         return
@@ -245,6 +245,7 @@ class RealTimeProtection:
             if res["verdict"] == MALWARE and self.settings["auto_quarantine"]:
                 try:
                     winsys.set_startup_item(item, False)
+                    winsys.mark_blocked(item)
                     action = "retiré du démarrage"
                     if os.path.exists(res["path"]):
                         winsys.kill_process(res["path"])
