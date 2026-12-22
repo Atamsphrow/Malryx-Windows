@@ -8,10 +8,10 @@ from PySide6.QtWidgets import (QGridLayout, QHBoxLayout, QProgressBar, QSpinBox,
                                QVBoxLayout, QWidget)
 
 from .. import cleaner, performance, winsys
-from .common import Page, btn, confirm, fmt_date, info
+from .common import Page, btn, confirm, fmt_date, info, offer_admin
 from .theme import C, VERDICT_COLORS, icon
-from .widgets import Card, StatCard, Table, Toggle, icon_label, label
-from .workers import FuncWorker, TaskWorker
+from .widgets import Card, SelectAll, StatCard, Table, Toggle, icon_label, label
+from .workers import FuncWorker, TaskWorker, busy
 
 H = cleaner.human
 IMPACT_COL = {"Élevé": C["bad"], "Moyen": C["warn"], "Faible": C["ok"], "Inconnu": C["muted"]}
@@ -71,6 +71,8 @@ class PerformancePage(Page):
         return w
 
     def _load_startup(self):
+        if busy(getattr(self, "_sw", None), self._load_startup):
+            return
         def work():
             items = performance.startup_impact(winsys.all_startup_items())
             return items, performance.boot_info()
@@ -118,16 +120,27 @@ class PerformancePage(Page):
             self.st_table.setItem(r, 5, it)
 
     def _toggle_startup(self):
-        for r, it in self.st_table.selected_data():
+        sel = self.st_table.selected_data()
+        if not sel:
+            info(self, "Démarrage", "Sélectionnez d'abord un ou plusieurs programmes dans la liste (Ctrl + clic pour plusieurs)."); return
+        denied, errors = [], []
+        for r, it in sel:
             enable = self.st_table.item(r, 2).text() == "Désactivé"
             try:
                 if winsys.set_startup_item(it, enable):
                     self.app.log(f"Démarrage : {it['name']} {'activé' if enable else 'désactivé'}")
+                elif winsys.IS_WIN:
+                    denied.append(it["name"])       # tâche planifiée : schtasks a refusé
             except PermissionError:
-                info(self, "Démarrage", "Droits administrateur requis pour cet élément.")
+                denied.append(it["name"])
             except OSError as e:
-                info(self, "Démarrage", str(e))
+                errors.append(f"{it['name']} : {e}")
         self._load_startup()
+        if errors:
+            info(self, "Démarrage", "\n".join(errors[:6]))
+        if denied:
+            offer_admin(self, "Démarrage", "Ces éléments concernent tous les utilisateurs du PC et nécessitent les droits "
+                        "administrateur :\n" + "\n".join(f"• {n}" for n in denied[:8]))
 
     # ------------------------------------------------------------------ mode veille
     def _sleep(self):
@@ -152,18 +165,26 @@ class PerformancePage(Page):
         v.addWidget(c)
         hh = QHBoxLayout(); hh.setSpacing(16)
         a = Card()
-        r = QHBoxLayout(); r.addWidget(label("Applications actives en arrière-plan", "Section")); r.addStretch()
-        r.addWidget(btn("Ne jamais endormir", slot=self._whitelist))
-        r.addWidget(btn("  Mettre en veille", "pause", "Primary", slot=self._sleep_sel))
+        th = QHBoxLayout(); th.addWidget(label("Applications actives en arrière-plan", "Section")); th.addStretch()
+        a.lay.addLayout(th)
+        r = QHBoxLayout()
         a.lay.addLayout(r)
         self.sl_cand = Table(["Application", "Mémoire", "Processus"], stretch_col=0)
+        th.addWidget(SelectAll(self.sl_cand))
+        r.addWidget(btn("Ne jamais endormir", slot=self._whitelist))
+        r.addWidget(btn("  Mettre en veille", "pause", "Primary", slot=self._sleep_sel))
+        r.addStretch()
         a.lay.addWidget(self.sl_cand)
         hh.addWidget(a, 1)
         b = Card()
-        r = QHBoxLayout(); r.addWidget(label("En veille", "Section")); r.addStretch()
-        r.addWidget(btn("  Réveiller", "play", slot=self._wake_sel))
+        th = QHBoxLayout(); th.addWidget(label("En veille", "Section")); th.addStretch()
+        b.lay.addLayout(th)
+        r = QHBoxLayout()
         b.lay.addLayout(r)
         self.sl_sleep = Table(["Application", "Mémoire", "Depuis"], stretch_col=0)
+        th.addWidget(SelectAll(self.sl_sleep))
+        r.addWidget(btn("  Réveiller", "play", slot=self._wake_sel))
+        r.addStretch()
         b.lay.addWidget(self.sl_sleep)
         hh.addWidget(b, 1)
         v.addLayout(hh, 1)
@@ -205,9 +226,10 @@ class PerformancePage(Page):
         top.addWidget(self.u_info, 1)
         self.u_an = btn("Rechercher", "search", slot=self._upd_scan)
         self.u_go = btn("  Mettre à jour la sélection", "download", "Primary", slot=self._upd_go); self.u_go.setEnabled(False)
-        top.addWidget(self.u_an); top.addWidget(self.u_go)
         v.addLayout(top)
         self.u_table = Table(["", "Logiciel", "Version installée", "Nouvelle version", "Priorité", "État"], stretch_col=1)
+        for b in (self.u_an, SelectAll(self.u_table), self.u_go):
+            top.addWidget(b)
         self.u_table.setColumnWidth(0, 34)
         v.addWidget(self.u_table, 1)
         return w
@@ -292,6 +314,8 @@ class PerformancePage(Page):
         return w
 
     def _load_health(self):
+        if busy(getattr(self, "_hw", None), self._load_health):
+            return
         self.h_info.setText("Lecture des capteurs…")
         self._hw = FuncWorker(performance.health); self._hw.result.connect(self._health_loaded); self._hw.start()
 

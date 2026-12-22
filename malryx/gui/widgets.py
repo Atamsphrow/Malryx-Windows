@@ -323,9 +323,12 @@ class SelectAll(QPushButton):
         self._t.timeout.connect(self.refresh)
         m = view.model()
         for sig in (m.rowsInserted, m.rowsRemoved, m.dataChanged, m.modelReset, view.itemSelectionChanged):
-            sig.connect(lambda *_: self._t.start())
+            sig.connect(self._later)        # méthode et non lambda : Qt la déconnecte tout seul à la fermeture
         self.clicked.connect(self._toggle)
         self.refresh()
+
+    def _later(self, *_):
+        self._t.start()
 
     def _boxes(self):
         v = self.view

@@ -43,7 +43,7 @@ class ProtectionPage(Page):
             t = label(title); t.setStyleSheet("font-weight:700;font-size:10.5pt")
             tv.addWidget(t); tv.addWidget(label(desc, muted=True, wrap=True))
             if key == "web_protection":
-                self.web_info = label("", muted=True)
+                self.web_info = label("", muted=True, wrap=True)
                 tv.addWidget(self.web_info)
                 wb = QHBoxLayout()
                 wb.addWidget(btn("Mettre à jour la liste", "download", slot=self._web_update))
@@ -51,7 +51,7 @@ class ProtectionPage(Page):
                 wb.addStretch()
                 tv.addLayout(wb)
             if key == "exec_guard":
-                self.exec_mode = label("", muted=True)
+                self.exec_mode = label("", muted=True, wrap=True)
                 tv.addWidget(self.exec_mode)
             if key == "usb_monitor":
                 self.usb_auto = Toggle(app.settings["usb_autoscan"])
@@ -79,7 +79,7 @@ class ProtectionPage(Page):
         h.addWidget(dirs, 2)
         act = Card()
         act.lay.addWidget(label("Activité en direct", "Section"))
-        self.live = Table(["Heure", "Type", "Élément", "Action"], stretch_col=2)
+        self.live = Table(["Heure", "Type", "Élément", "Action"], stretch_col=2, path_col=2)
         self.live.setMinimumHeight(220)
         act.lay.addWidget(self.live)
         h.addWidget(act, 3)

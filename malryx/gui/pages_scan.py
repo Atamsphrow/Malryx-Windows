@@ -6,12 +6,12 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (QListWidgetItem, QFileDialog, QFrame, QHBoxLayout, QListWidget, QProgressBar, QPushButton,
                                QStackedWidget, QVBoxLayout, QWidget, QTableWidgetItem)
 
-from .. import history, quarantine, winsys
+from .. import history, treat, winsys
 from ..engine import MALWARE, SUSPECT
 from .common import DetailDialog, Page, btn, confirm, info
 from .theme import C, icon, pixmap
-from .widgets import Card, Table, icon_label, label
-from .workers import STAGES, ScanWorker
+from .widgets import Card, SelectAll, Table, icon_label, label
+from .workers import STAGES, ScanWorker, TaskWorker
 
 
 class ScanTypeCard(QPushButton):
@@ -163,16 +163,15 @@ class ScanPage(Page):
         v.addLayout(top)
 
         res = Card()
-        h = QHBoxLayout(); self.res_title = label("Détections", "Section"); h.addWidget(self.res_title); h.addStretch()
-        self.sel_all = btn("Tout sélectionner", slot=lambda: self._check_all(True))
+        h = QHBoxLayout(); self.res_title = label("Détections", "Section"); res.lay.addWidget(self.res_title); h.addStretch()
         self.q_btn = btn("  Mettre en quarantaine", "box", "Primary", slot=self._quarantine_selected)
         self.ign_btn = btn("Ignorer toujours", slot=self._allow_selected)
         self.loc_btn = btn("Ouvrir l'emplacement", "folder", slot=self._open_loc)
+        res.lay.addLayout(h)
+        self.table = Table(["", "Verdict", "Menace", "Élément", "Raison principale"], stretch_col=3, path_col=3)
+        self.sel_all = SelectAll(self.table)
         for b in (self.sel_all, self.loc_btn, self.ign_btn, self.q_btn):
             h.addWidget(b)
-        res.lay.addLayout(h)
-        self.table = Table(["", "Verdict", "Menace", "Élément", "Raison principale"], stretch_col=3)
-        self.table.setColumnWidth(0, 34)
         self.table.cellDoubleClicked.connect(self._details)
         res.lay.addWidget(self.table)
         v.addWidget(res, 1)
@@ -274,7 +273,7 @@ class ScanPage(Page):
         self.app.after_scan(s)
 
     def _actions(self, on):
-        for b in (self.sel_all, self.q_btn, self.ign_btn, self.loc_btn):
+        for b in (self.q_btn, self.ign_btn, self.loc_btn):
             b.setEnabled(on)
 
     def _pause(self):
@@ -287,12 +286,6 @@ class ScanPage(Page):
     def _cancel(self):
         if self.worker:
             self.worker.cancel()
-
-    def _check_all(self, v):
-        for r in range(self.table.rowCount()):
-            it = self.table.item(r, 0)
-            if it.flags() & Qt.ItemIsUserCheckable:
-                it.setCheckState(Qt.Checked if v else Qt.Unchecked)
 
     def _checked(self):
         return [(r, self.table.item(r, 0).data(Qt.UserRole)) for r in range(self.table.rowCount())
@@ -311,26 +304,26 @@ class ScanPage(Page):
         if not items:
             info(self, "Quarantaine", "Cochez les éléments à mettre en quarantaine.")
             return
-        ok = fail = 0
-        for row, r in items:
-            try:
-                if r.get("registry"):
-                    winsys.fix_registry(r["registry"])
-                    self._mark(row, "RÉPARÉ", C["ok"]); action = "registre réparé"
-                else:
-                    winsys.kill_process(r["path"])
-                    quarantine.quarantine(r["path"], r)
-                    self._mark(row, "EN QUARANTAINE", C["ok"]); action = "mis en quarantaine"
+        self._actions(False); self.new_b.setEnabled(False); self.table.setEnabled(False)
+        self._qw = TaskWorker(treat.neutralize, [r for _, r in items])
+        self._qw.progress.connect(self.current.setText)
+        self._qw.result.connect(lambda res: self._treated([row for row, _ in items], res))
+        self._qw.start()
+
+    def _treated(self, rows, res):
+        self._actions(True); self.new_b.setEnabled(True); self.table.setEnabled(True)
+        if isinstance(res, Exception):
+            info(self, "Quarantaine", str(res)); return
+        ok = 0
+        for row, (r, action, why) in zip(rows, res):
+            if action:
+                self._mark(row, "RÉPARÉ" if r.get("registry") else "EN QUARANTAINE", C["ok"])
                 history.add("Analyse", r, action); ok += 1
-            except PermissionError:
-                fail += 1
-            except OSError as e:
-                fail += 1; self.app.log(f"Quarantaine impossible : {r['path']} ({e})")
+            else:
+                self.app.log(f"Quarantaine impossible : {r['path']} ({why})")
         self.app.pending_threats = max(0, self.app.pending_threats - ok)
-        msg = f"{ok} élément(s) traité(s)."
-        if fail:
-            msg += f"\n{fail} élément(s) n'ont pas pu être traités : relancez Malryx en administrateur."
-        info(self, "Quarantaine", msg)
+        self.current.setText(f"{ok}/{len(res)} élément(s) traité(s)")
+        info(self, "Quarantaine", treat.summary(res))
         self.app.refresh_all()
 
     def _allow_selected(self):

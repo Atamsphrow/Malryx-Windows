@@ -54,6 +54,7 @@ class PcScanPage(Page):
     def __init__(self, app):
         super().__init__(app, "Analyse du PC", "Menaces, sécurité, espace, performances et confidentialité en une seule analyse", scroll=False)
         self.problems = []
+        self.worker = None
         top = Card(); h = QHBoxLayout(); top.lay.addLayout(h)
         self.ring = Ring(); h.addWidget(self.ring); h.addSpacing(20)
         v = QVBoxLayout(); v.addStretch()
