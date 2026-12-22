@@ -253,6 +253,8 @@ class MainWindow(QMainWindow):
         msg = bytes(c.readAll()).decode("utf-8", "ignore")
         if msg.startswith("scan\t"):
             self.start_scan("personnalisée", [p for p in msg.split("\t")[1:] if p])
+        elif msg == "quit":          # désinstallation : fermeture propre (réveille les applications endormies)
+            QTimer.singleShot(0, self.quit)
         else:
             self.show_window()
 
@@ -618,15 +620,20 @@ class MainWindow(QMainWindow):
         if dlg.choice == "kill" and sus:
             exe = self.ransomware.terminate(sus["pid"])
             res = {"path": exe, "verdict": MALWARE, "threat": "Ransomware (comportement)", "reasons": [d["reason"]], "sha256": None}
-            try:
-                if exe and Path(exe).exists():
-                    from .. import quarantine
-                    quarantine.quarantine(exe, res)
-                    history.add("Anti-ransomware", res, "arrêté + quarantaine")
+            from .. import treat
+            from .workers import TaskWorker
+
+            def treated(r):
+                _, action, why = (None, None, str(r)) if isinstance(r, Exception) else r[0]
+                history.add("Anti-ransomware", res, "arrêté + quarantaine" if action else f"arrêté (quarantaine impossible : {why})")
+                if action:
                     self.settings.bump("threats")
-            except OSError as e:
-                history.add("Anti-ransomware", res, f"arrêté (quarantaine impossible : {e})")
-            self.start_scan("rapide")
+                self.start_scan("rapide")
+            if exe and Path(exe).exists():
+                self._ransom_w = TaskWorker(treat.neutralize, [res])
+                self._ransom_w.result.connect(treated); self._ransom_w.start()
+            else:
+                self.start_scan("rapide")
         elif dlg.choice == "resume" and sus:
             self.ransomware.resume(sus["pid"])
             if sus.get("exe"):

@@ -7,10 +7,10 @@ from PySide6.QtWidgets import (QCheckBox, QFileDialog, QGridLayout, QHBoxLayout,
                                QTabWidget, QVBoxLayout, QWidget)
 
 from .. import cleaner, privacy, winsys
-from .common import Page, btn, confirm, fmt_date, info
+from .common import Page, btn, confirm, fmt_date, info, offer_admin
 from .theme import C, icon
-from .widgets import Card, SettingRow, Table, Toggle, icon_label, label
-from .workers import FuncWorker, TaskWorker
+from .widgets import Card, SelectAll, SettingRow, Table, Toggle, icon_label, label
+from .workers import FuncWorker, TaskWorker, busy
 
 H = cleaner.human
 KINDS = ["Historique", "Cache", "Sessions", "Cookies"]
@@ -41,7 +41,7 @@ class PrivacyPage(Page):
     def _traces(self):
         w, v = self._box()
         top = QHBoxLayout()
-        self.t_info = label("", muted=True, wrap=True); top.addWidget(self.t_info, 1)
+        self.t_info = label("", muted=True, wrap=True); v.addWidget(self.t_info); top.addStretch()
         self.t_kinds = {}
         for k in KINDS:
             cb = QCheckBox(k); cb.setChecked(k != "Cookies" or self.app.settings["traces_cookies"])
@@ -49,16 +49,19 @@ class PrivacyPage(Page):
                 cb.setToolTip("Effacer les cookies vous déconnecte de vos sites (Gmail, Facebook…).")
                 cb.toggled.connect(lambda val: self.app.settings.__setitem__("traces_cookies", val))
             self.t_kinds[k] = cb; top.addWidget(cb)
-        top.addWidget(btn("Actualiser", "refresh", slot=self._load_traces))
-        top.addWidget(btn("  Effacer", "trash", "Primary", slot=self._clean_traces))
         v.addLayout(top)
         self.t_table = Table(["", "Navigateur", "Historique", "Cache", "Sessions", "Cookies", "État"], stretch_col=1)
+        top.addWidget(btn("Actualiser", "refresh", slot=lambda: self._load_traces()))
+        top.addWidget(SelectAll(self.t_table))
+        top.addWidget(btn("  Effacer", "trash", "Primary", slot=self._clean_traces))
         self.t_table.setColumnWidth(0, 34)
         v.addWidget(self.t_table, 1)
         v.addWidget(label("Les mots de passe enregistrés et les favoris ne sont jamais supprimés.", muted=True))
         return w
 
     def _load_traces(self):
+        if busy(getattr(self, "_tw", None), self._load_traces):
+            return
         self._tw = FuncWorker(privacy.browser_traces); self._tw.result.connect(self._traces_loaded); self._tw.start()
 
     def _traces_loaded(self, res):
@@ -123,13 +126,17 @@ class PrivacyPage(Page):
     def _load_tweaks(self):
         for t in privacy.tweak_states():
             tg = self.tl_rows[t["id"]]
-            tg.setChecked(t["applied"]); tg.setEnabled(t["available"] and (winsys.is_admin() or not t["admin"]))
+            tg.setChecked(t["applied"]); tg.setEnabled(t["available"])
         n = sum(t["applied"] for t in privacy.tweak_states())
         self.tl_info.setText(f"{n}/{len(privacy.TWEAKS)} protections actives. Chaque réglage est réversible : "
                              "Malryx sauvegarde la valeur d'origine." + ("" if winsys.is_admin() else
-                             " Les réglages « administrateur » nécessitent de relancer Malryx en administrateur."))
+                             " Pour les réglages « administrateur », Malryx proposera de se relancer avec ces droits."))
 
     def _tweak(self, tid, val):
+        if not winsys.is_admin() and any(t["id"] == tid and t["admin"] for t in privacy.tweak_states()):
+            self.tl_rows[tid].setChecked(not val)
+            offer_admin(self, "Confidentialité", "Ce réglage concerne tout le PC : il nécessite les droits administrateur.")
+            return
         try:
             privacy.apply_tweak(tid, val)
             self.app.log(f"Confidentialité : {tid} {'appliqué' if val else 'restauré'}")
@@ -240,7 +247,7 @@ class PrivacyPage(Page):
         if not paths or not confirm(self, "Destructeur", f"Détruire définitivement {len(paths)} élément(s) ?\n"
                                     "Cette action est IRRÉVERSIBLE.", "Détruire", True):
             return
-        self._shw = TaskWorker(privacy.shred, paths, self.sh_pass.value())
+        self._shw = TaskWorker(privacy.shred_all, paths, self.sh_pass.value())
         self._shw.progress.connect(self.sh_info.setText)
         self._shw.result.connect(self._shredded); self._shw.start()
 
@@ -252,4 +259,4 @@ class PrivacyPage(Page):
         self.sh_info.setText(f"{done} fichier(s) détruit(s)")
         self.app.log(f"Destructeur : {done} fichier(s) détruit(s)")
         if errors:
-            info(self, "Destructeur", f"{len(errors)} fichier(s) n'ont pas pu être détruits (ouverts ?) :\n" + "\n".join(errors[:5]))
+            info(self, "Destructeur", f"{len(errors)} fichier(s) n'ont pas pu être détruits :\n" + "\n".join(errors[:5]))

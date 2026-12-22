@@ -6,7 +6,7 @@ from .. import history, winsys
 from ..engine import MALWARE, SUSPECT
 from .common import DetailDialog, Page, btn, confirm, info
 from .theme import C, icon
-from .widgets import Card, EmptyState, Table, label
+from .widgets import Card, EmptyState, SelectAll, Table, label
 from .workers import AndroidScanWorker, FuncWorker
 
 HELP = ("1. Sur le téléphone : Paramètres → À propos du téléphone → touchez 7 fois « Numéro de build ».\n"
@@ -75,9 +75,12 @@ class DevicesPage(Page):
         self.only_risk = QCheckBox("Afficher uniquement les risques"); self.only_risk.setChecked(True)
         self.only_risk.toggled.connect(self._filter)
         h.addWidget(self.only_risk)
-        h.addWidget(btn("Désinstaller", "trash", "Danger", slot=self._uninstall))
         res.lay.addLayout(h)
         self.table = Table(["Application", "Verdict", "Score", "Raisons"], stretch_col=3)
+        # proposé uniquement quand la liste est filtrée sur les risques : on ne sélectionne pas tout le téléphone par erreur
+        self.sel_all = SelectAll(self.table); self.only_risk.toggled.connect(self.sel_all.setVisible)
+        h.addWidget(self.sel_all)
+        h.addWidget(btn("Désinstaller", "trash", "Danger", slot=self._uninstall))
         self.table.cellDoubleClicked.connect(self._details)
         res.lay.addWidget(self.table)
         v.addWidget(res, 1)

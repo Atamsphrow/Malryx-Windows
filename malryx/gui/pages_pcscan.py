@@ -6,13 +6,17 @@ from PySide6.QtWidgets import QFrame, QGridLayout, QHBoxLayout, QStackedWidget, 
 from .. import pcscan
 from .common import Page, btn, fmt_date, info
 from .theme import C, icon
-from .widgets import Card, Table, icon_label, label
+from .widgets import Card, SelectAll, Table, icon_label, label
 from .workers import PcScanWorker, TaskWorker
 
 CAT_ICON = {"Sécurité": ("shield", C["bad"]), "Performances": ("zap", C["warn"]),
             "Espace disque": ("disk", C["info"]), "Confidentialité": ("eye", C["accent"])}
 NAV_FOR = {"review_threats": "history", "audit": "tools", "startup": "performance", "sleep": "performance",
            "health": "performance", "realtime": None}
+
+
+def short(t, n=36):
+    return t if len(t) <= n else t[:n - 1].rstrip() + "…"
 
 
 class Ring(QWidget):
@@ -88,6 +92,7 @@ class PcScanPage(Page):
         res.lay.addLayout(hh)
         self.table = Table(["", "Catégorie", "Problème", "Détail", "Action"], stretch_col=3)
         self.table.setColumnWidth(0, 34)
+        hh.addWidget(SelectAll(self.table))
         res.lay.addWidget(self.table)
         self.body.addWidget(res, 1)
         self._show_last()
@@ -101,6 +106,8 @@ class PcScanPage(Page):
     # ---------- analyse ----------
     def start(self):
         self.app.go("pcscan")
+        if self.worker and self.worker.isRunning():
+            return
         self.table.setRowCount(0)
         self.go_btn.hide(); self.fix_btn.hide(); self.stop_btn.show()
         self.title.setText("Analyse en cours…")
@@ -135,7 +142,7 @@ class PcScanPage(Page):
             items = [p for p in problems if p["category"] == cat]
             num.setText(str(len(items)))
             num.setStyleSheet(f"color:{C['ok'] if not items else C['bad'] if any(p['severity'] == 'bad' for p in items) else C['warn']}")
-            d.setText("Rien à signaler" if not items else items[0]["title"][:38])
+            d.setText("Rien à signaler" if not items else short(items[0]["title"]))
         self.table.setRowCount(0)
         for p in problems:
             r = self.table.add_row(["", p["category"], p["title"], p["detail"], ""], data=p)
@@ -168,10 +175,12 @@ class PcScanPage(Page):
                 self.app.go(target)
 
     def fix_all(self):
-        rows = [(r, d) for r, d in self.table.all_data()
+        rows = [(r, d) for r, d in self.table.all_data()        # uniquement les lignes cochées
                 if self.table.item(r, 0).flags() & Qt.ItemIsUserCheckable and self.table.item(r, 0).checkState() == Qt.Checked]
         if rows:
             self._run_fixes(rows)
+        else:
+            info(self, "Correction", "Cochez au moins un problème à corriger.")
 
     def _run_fixes(self, rows):
         self.fix_btn.setEnabled(False); self.go_btn.setEnabled(False)
@@ -198,11 +207,15 @@ class PcScanPage(Page):
             info(self, "Correction", str(res)); return
         for r, msg in res:
             it = self.table.item(r, 0)
-            it.setFlags(it.flags() & ~Qt.ItemIsUserCheckable); it.setData(Qt.CheckStateRole, None)
             ok = not msg.startswith("échec")
-            it.setIcon(icon("check" if ok else "alert", C["ok"] if ok else C["bad"], 16))
+            if not ok:              # on garde la case et le bouton pour pouvoir réessayer ; la raison est affichée
+                it.setIcon(icon("alert", C["bad"], 16))
+                d = self.table.item(r, 3); d.setText(msg.capitalize()); d.setToolTip(msg); d.setForeground(QColor(C["bad"]))
+                continue
+            it.setFlags(it.flags() & ~Qt.ItemIsUserCheckable); it.setData(Qt.CheckStateRole, None)
+            it.setIcon(icon("check", C["ok"], 16))
             self.table.removeCellWidget(r, 4)
-            cell = QTableWidgetItem(msg); cell.setForeground(QColor(C["ok"] if ok else C["bad"]))
+            cell = QTableWidgetItem(msg); cell.setForeground(QColor(C["ok"])); cell.setToolTip(msg)
             self.table.setItem(r, 4, cell)
             p = self.table.item(r, 0).data(Qt.UserRole)
             if p and p["fix"] == "realtime":
@@ -214,7 +227,7 @@ class PcScanPage(Page):
             items = [p for p in remaining if p["category"] == cat]
             num.setText(str(len(items)))
             num.setStyleSheet(f"color:{C['ok'] if not items else C['warn']}")
-            d.setText("Rien à signaler" if not items else items[0]["title"][:38])
+            d.setText("Rien à signaler" if not items else short(items[0]["title"]))
         self.fix_btn.setVisible(any(p["auto"] for p in remaining))
         self.title.setText("Corrections appliquées" + (f" · {left} problème(s) demandent votre choix" if left else ""))
         self.sub.setText("Relancez l'analyse pour vérifier le résultat.")
