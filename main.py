@@ -6,6 +6,8 @@
   Malryx.exe --diagnostic         rapport de diagnostic sur le Bureau (raccourci « Malryx – Diagnostic »)
   Malryx.exe --selftest r.json    autotest complet (build GitHub) ; code de sortie 0 = OK
              [--require-clamav]   … et ClamAV doit démarrer et détecter le fichier de test EICAR
+  Malryx.exe --uninstall-cleanup  supprime toutes les traces de Malryx sur le PC (lancé par le désinstallateur ;
+             [--yes]              sans --yes, demande confirmation : à utiliser avec l'exe portable)
 """
 import argparse
 import os
@@ -13,6 +15,15 @@ import sys
 
 
 def main():
+    # 0. Désinstallation : avant le journal, qui recréerait le dossier de données que l'on vient de supprimer.
+    if "--uninstall-cleanup" in sys.argv[1:]:
+        from malryx import uninstall
+        return uninstall.main(sys.argv[1:])
+
+    if "--elevated" in sys.argv[1:]:        # action unique en administrateur, demandée par Malryx (voir malryx/elevate.py)
+        from malryx import elevate
+        return elevate.main(sys.argv[1:])
+
     # 1. Journal des erreurs AVANT tout le reste : même une dépendance manquante est enregistrée et expliquée.
     from malryx import crashlog
     crashlog.install()

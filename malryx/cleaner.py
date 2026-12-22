@@ -48,6 +48,35 @@ DEEP_NAMES = {"Ancienne installation de Windows (Windows.old)", "Journaux de Win
               "Vidages mémoire du système", "Fichiers d'installation de pilotes obsolètes", "Journaux système"}
 
 
+DISM = "Composants Windows obsolètes (DISM)"
+
+
+def wants_admin(name):
+    """Catégories situées dans les dossiers de Windows : un utilisateur standard ne peut pas les supprimer."""
+    return name in DEEP_NAMES or name in ("Fichiers temporaires de Windows", "Cache de Windows Update", DISM)
+
+
+def clean_all(names, progress=None):
+    """Nettoie ; les catégories de Windows passent par une demande d'autorisation. Renvoie (octets, avertissement ou None)."""
+    from . import elevate
+    adm = [n for n in names if wants_admin(n)] if elevate.available() else []
+    freed, warn = clean([n for n in names if n not in adm], progress), None
+    if adm:
+        if progress:
+            progress("Autorisation administrateur demandée par Windows, puis nettoyage des dossiers système…")
+        try:
+            code = elevate.run("clean", names=adm)
+            if elevate.FREED <= code < 2 * elevate.FREED:
+                freed += (code - elevate.FREED) * 1_000_000
+            else:
+                warn = "le nettoyage des dossiers système a échoué"
+        except elevate.Cancelled:
+            warn = "dossiers système non nettoyés (autorisation refusée)"
+        except OSError as e:
+            warn = f"dossiers système non nettoyés : {e}"
+    return freed, warn
+
+
 def _files(root, pattern=None):
     if root.is_file():
         yield str(root)
@@ -82,7 +111,7 @@ def analyse(deep=False):
         res.append({"name": name, "size": size, "count": count, "deep": name in DEEP_NAMES})
     res.append({"name": "Corbeille", "size": recycle_bin_size(), "count": None, "deep": False})
     if deep and IS_WIN:
-        res.append({"name": "Composants Windows obsolètes (DISM)", "size": 0, "count": None, "deep": True,
+        res.append({"name": DISM, "size": 0, "count": None, "deep": True,
                     "note": "taille connue après nettoyage"})
     return res
 
@@ -106,10 +135,13 @@ def clean(names, progress=None):
             freed += recycle_bin_size()
             empty_recycle_bin()
             continue
-        if name.startswith("Composants Windows obsolètes"):
+        if name == DISM:
             if IS_WIN:
-                subprocess.run(["Dism.exe", "/Online", "/Cleanup-Image", "/StartComponentCleanup"],
-                               capture_output=True, stdin=subprocess.DEVNULL, creationflags=NO_WINDOW, timeout=3600)
+                try:
+                    subprocess.run(["Dism.exe", "/Online", "/Cleanup-Image", "/StartComponentCleanup"],
+                                   capture_output=True, stdin=subprocess.DEVNULL, creationflags=NO_WINDOW, timeout=3600)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
             continue
         for r in cats.get(name, []):
             if r.name.lower() == "windows.old" and IS_WIN:
