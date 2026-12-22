@@ -140,7 +140,7 @@ def scan_app(adb, engine, serial, pkg, workdir, acc_services=""):
 def scan_device(adb, engine, serial, include_system=False, storage=False, on_result=None, cancel=None):
     results = []
     acc = adb.accessibility_services(serial)
-    with tempfile.TemporaryDirectory(prefix="am_android_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="malryx_") as tmp:
         pkgs = adb.packages(serial, include_system)
         for i, pkg in enumerate(pkgs):
             if cancel and cancel():

@@ -144,24 +144,20 @@ def run(app, progress=lambda step, i, n: None, cancel=lambda: False):
 
 def fix(app, p, progress=lambda m: None):
     """Corrige automatiquement un problème. Renvoie un texte de résultat."""
-    from . import history, quarantine
+    from . import history, treat
     k = p["fix"]
     if k == "threats":
-        n = 0
-        for t in p["data"]:
-            try:
-                if t.get("registry"):
-                    winsys.fix_registry(t["registry"])
-                else:
-                    winsys.kill_process(t["path"])
-                    quarantine.quarantine(t["path"], t)
-                history.add("Analyse du PC", t, "neutralisé"); n += 1
-            except OSError:
-                continue
+        res = treat.neutralize(p["data"], progress)
+        for t, action, _ in res:
+            if action:
+                history.add("Analyse du PC", t, "neutralisé")
+        n, fails = sum(a is not None for _, a, _ in res), [w for _, a, w in res if a is None]
+        if fails:
+            raise RuntimeError(f"{n}/{len(res)} neutralisée(s), {fails[0]}")
         return f"{n} menace(s) neutralisée(s)"
     if k == "junk":
-        freed = cleaner.clean(p["data"], progress)
-        return f"{cleaner.human(freed)} libérés"
+        freed, warn = cleaner.clean_all(p["data"], progress)
+        return f"{cleaner.human(freed)} libérés" + (f" · {warn}" if warn else "")
     if k == "traces":
         freed, skipped = 0, []
         for b in p["data"]["browsers"]:

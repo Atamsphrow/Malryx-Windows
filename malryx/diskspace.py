@@ -142,6 +142,39 @@ def recycle(paths):
     return ok, errors
 
 
+def recycle_all(paths, progress=None):
+    """Corbeille, avec une demande d'autorisation unique pour les éléments protégés. Renvoie (ok, [(chemin, raison)])."""
+    from . import elevate
+    if progress:
+        progress("Envoi à la Corbeille…")
+    ok, errors = recycle(paths)
+    denied = [p for p in errors if elevate.needs_admin(p)]
+    why = {p: "accès refusé" if p in denied else "ouvert dans un autre programme ?" for p in errors}
+    if denied and elevate.available():
+        if progress:
+            progress("Autorisation administrateur demandée par Windows…")
+        reason = "accès refusé, même en administrateur"
+        try:
+            elevate.run("recycle", paths=denied)
+        except elevate.Cancelled:
+            reason = "autorisation administrateur refusée"
+        except OSError as e:
+            reason = str(e)
+        for p in denied:
+            if os.path.lexists(p):
+                why[p] = reason
+            else:
+                ok += 1; del why[p]
+    return ok, list(why.items())
+
+
+def explain_errors(errors, limit=6):
+    if not errors:
+        return ""
+    return (f"\n\n{len(errors)} non supprimé(s) :\n" + "\n".join(f"• {os.path.basename(p) or p} : {w}" for p, w in errors[:limit]) +
+            (f"\n… et {len(errors) - limit} autre(s)" if len(errors) > limit else ""))
+
+
 # ---------------------------------------------------------------------------- restes de désinstallation
 KEEP_NAMES = {
     "microsoft", "windows", "windowsapps", "packages", "common files", "internet explorer", "windows defender",
@@ -272,12 +305,12 @@ def find_leftovers(progress=None, cancel=None):
     return sorted(found, key=lambda x: -x["size"])
 
 
-def remove_leftovers(items):
+def remove_leftovers(items, progress=None):
     """Sauvegarde puis supprime. Dossiers → Corbeille ; registre → export .reg dans le dossier de Malryx."""
     backup = data_dir("sauvegardes_restes")
     ok, errors = 0, []
     folders = [i["path"] for i in items if i["kind"] == "dossier"]
-    n, errs = recycle(folders)
+    n, errs = recycle_all(folders, progress)
     ok += n; errors += errs
     for it in items:
         if it["kind"] != "registre":
@@ -286,10 +319,10 @@ def remove_leftovers(items):
         reg_file = backup / f"{datetime.now():%Y%m%d_%H%M%S}_{safe}.reg"
         exp = subprocess.run(["reg", "export", it["path"], str(reg_file), "/y"], capture_output=True, stdin=subprocess.DEVNULL, creationflags=0x08000000)
         if exp.returncode != 0:
-            errors.append(it["path"]); continue
+            errors.append((it["path"], "sauvegarde impossible")); continue
         rm = subprocess.run(["reg", "delete", it["path"], "/f"], capture_output=True, stdin=subprocess.DEVNULL, creationflags=0x08000000)
         if rm.returncode == 0:
             ok += 1
         else:
-            errors.append(it["path"])
+            errors.append((it["path"], "suppression refusée"))
     return ok, errors

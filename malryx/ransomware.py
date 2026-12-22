@@ -16,7 +16,8 @@ from collections import deque
 from pathlib import Path
 
 from .engine import entropy
-from .paths import IS_WIN
+from . import winsys
+from .paths import IS_WIN, is_own_executable
 
 try:
     import psutil
@@ -30,8 +31,7 @@ KNOWN_EXT = {".docx", ".doc", ".xlsx", ".xls", ".pptx", ".pdf", ".jpg", ".jpeg",
 SAFE_PROCS = {"system", "registry", "svchost.exe", "msmpeng.exe", "searchindexer.exe", "explorer.exe",
               "onedrive.exe", "dropbox.exe", "googledrivefs.exe", "malryx.exe", "python.exe", "pythonw.exe",
               "tiworker.exe", "trustedinstaller.exe", "mbamservice.exe", "csrss.exe", "smss.exe", "wininit.exe",
-              "lsass.exe", "services.exe", "memcompression",
-              "clamd.exe", "freshclam.exe", "adb.exe"}          # moteurs lancés par Malryx lui-même
+              "lsass.exe", "services.exe", "memcompression"}
 BURST_WINDOW, BURST_COUNT = 10, 30
 
 
@@ -146,11 +146,15 @@ class RansomwareShield:
                 continue
         time.sleep(1.0)
         deltas = []
+        try:        # clamd, freshclam, adb… lancés par Malryx : ils écrivent beaucoup, ce ne sont jamais des coupables
+            own = {os.getpid()} | {c.pid for c in psutil.Process().children(recursive=True)}
+        except psutil.Error:
+            own = {os.getpid()}
         for p in psutil.process_iter(["pid"]):
             try:
-                if p.pid in snap and p.pid != os.getpid():
+                if p.pid in snap and p.pid not in own:
                     w0, name, exe = snap[p.pid]
-                    if (name or "").lower() in SAFE_PROCS:
+                    if (name or "").lower() in SAFE_PROCS or is_own_executable(exe):
                         continue
                     d = p.io_counters().write_bytes - w0
                     if d > 0:
@@ -187,8 +191,9 @@ class RansomwareShield:
         self.suspended.pop(pid, None)
 
     def terminate(self, pid):
-        try:
-            psutil.Process(pid).kill()
-        except Exception:
-            pass
-        return self.suspended.pop(pid, None)
+        """Arrête le programme (et ses autres instances) et attend sa fin, pour que son .exe puisse être déplacé."""
+        winsys.kill_pid(pid)
+        exe = self.suspended.pop(pid, None)
+        if exe:
+            winsys.kill_process(exe)
+        return exe

@@ -11,13 +11,16 @@ import hashlib
 import json
 import os
 import secrets
+import stat
 import struct
+import time
 from datetime import datetime
 from pathlib import Path
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from .paths import IS_WIN, data_dir
+from . import elevate
+from .paths import IS_WIN, data_dir, is_own_executable
 
 QDIR = data_dir("quarantaine")
 MAGIC = b"MLRXQ2\x00\x00"
@@ -32,6 +35,33 @@ def is_protected(path):
     """Fichiers système vitaux : jamais déplacés (un faux positif rendrait Windows inutilisable)."""
     p = os.path.normcase(os.path.abspath(str(path)))
     return p.lower().startswith(PROTECTED)
+
+
+def explain(e):
+    """Erreur Windows → texte court et lisible (sans le code ni le chemin entre guillemets et \\\\ doublés)."""
+    code = getattr(e, "winerror", None)
+    if code == 5:
+        return "accès refusé"
+    if code in (32, 33):
+        return "fichier utilisé par un autre programme"
+    return getattr(e, "strerror", None) or str(e)
+
+
+def _remove(path, tries=4):
+    """Supprime l'original ; Windows peut garder un .exe verrouillé un court instant après l'arrêt du programme."""
+    for i in range(tries):
+        try:
+            os.remove(path)
+            return
+        except PermissionError:
+            if i == tries - 1:
+                raise
+            if IS_WIN:
+                try:
+                    os.chmod(path, stat.S_IWRITE)      # attribut « lecture seule »
+                except OSError:
+                    pass
+            time.sleep(0.15)
 
 
 # ---------------------------------------------------------------------------- clé protégée
@@ -134,11 +164,15 @@ def _decrypt_file(src, dst, sha):
 
 
 # ---------------------------------------------------------------------------- API
-def quarantine(path, result):
+def quarantine(path, result, defer=None):
+    """Chiffre puis supprime l'original. Si Windows refuse la suppression faute de droits et que `defer` est une liste,
+    la copie chiffrée est gardée et l'élément y est ajouté : l'appelant termine en administrateur (voir treat.py)."""
     QDIR.mkdir(exist_ok=True)
     path = Path(path)
     if is_protected(path):
         raise PermissionError("fichier système protégé : il n'est pas déplacé (analyse manuelle recommandée)")
+    if is_own_executable(path):
+        raise PermissionError("composant de Malryx : il n'est pas déplacé")
     sha = result.get("sha256")
     if not sha:
         h = hashlib.sha256()
@@ -146,19 +180,34 @@ def quarantine(path, result):
             for c in iter(lambda: f.read(1 << 20), b""):
                 h.update(c)
         sha = h.hexdigest()
-    dest = QDIR / f"{sha}.qtn"
+    dest, meta_p = QDIR / f"{sha}.qtn", QDIR / f"{sha}.json"
+    # le même fichier peut déjà être en quarantaine (deux copies identiques) : un échec ne doit pas effacer cet élément
+    before = meta_p.read_text(encoding="utf-8") if meta_p.exists() and dest.exists() else None
     size = path.stat().st_size
     _encrypt_file(path, dest, sha)
     meta = {"original": str(path), "sha256": sha, "reasons": result.get("reasons"), "threat": result.get("threat"),
             "size": size, "format": "AES-256-GCM", "date": datetime.now().isoformat(timespec="seconds")}
-    (QDIR / f"{sha}.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+    meta_p.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
     try:
-        os.remove(path)
+        _remove(path)
     except OSError:
-        dest.unlink(missing_ok=True)
-        (QDIR / f"{sha}.json").unlink(missing_ok=True)
+        waiting = {"path": str(path), "sha256": sha, "before": before}
+        if defer is not None and elevate.needs_admin(path):
+            defer.append(waiting)
+            return dest
+        discard(waiting)
         raise
     return dest
+
+
+def discard(waiting):
+    """Annule une mise en quarantaine dont l'original n'a pas pu être supprimé."""
+    dest, meta_p = QDIR / f"{waiting['sha256']}.qtn", QDIR / f"{waiting['sha256']}.json"
+    if waiting["before"] is not None:
+        meta_p.write_text(waiting["before"], encoding="utf-8")
+    else:
+        dest.unlink(missing_ok=True)
+        meta_p.unlink(missing_ok=True)
 
 
 def list_items():
@@ -173,16 +222,65 @@ def list_items():
     return sorted(items, key=lambda m: m.get("date", ""), reverse=True)
 
 
+def _target(sha):
+    orig = Path(json.loads((QDIR / f"{sha}.json").read_text(encoding="utf-8"))["original"])
+    free, n = orig, 1
+    while free.exists():        # ne jamais écraser un fichier présent, même restauré auparavant
+        free = orig.with_name(orig.stem + "_restauré" + (f"_{n}" if n > 1 else "") + orig.suffix)
+        n += 1
+    return free
+
+
 def restore(sha):
-    meta_p, data_p = QDIR / f"{sha}.json", QDIR / f"{sha}.qtn"
-    meta = json.loads(meta_p.read_text(encoding="utf-8"))
-    orig = Path(meta["original"])
-    if orig.exists():
-        orig = orig.with_name(orig.stem + "_restauré" + orig.suffix)
+    orig = _target(sha)
     orig.parent.mkdir(parents=True, exist_ok=True)
-    _decrypt_file(data_p, orig, sha)
-    data_p.unlink(); meta_p.unlink()
+    _decrypt_file(QDIR / f"{sha}.qtn", orig, sha)
+    delete(sha)
     return orig
+
+
+def restore_many(shas, progress=None):
+    """Restaure un lot ; une seule demande d'autorisation si des dossiers sont protégés. Renvoie [(sha, chemin ou None, raison)]."""
+    res, waiting = {}, []
+    for i, sha in enumerate(shas):
+        if progress:
+            progress(f"Restauration {i + 1}/{len(shas)}…")
+        try:
+            res[sha] = (restore(sha), None)
+        except PermissionError as e:
+            if elevate.available():
+                waiting.append(sha)
+            else:
+                res[sha] = (None, explain(e))
+        except (OSError, ValueError) as e:
+            res[sha] = (None, explain(e))
+    if waiting:
+        if progress:
+            progress("Autorisation administrateur demandée par Windows…")
+        jobs, reason = [], "accès refusé, même en administrateur"
+        try:
+            for sha in waiting:
+                tmp = data_dir("elevation") / f"{secrets.token_hex(8)}.bin"
+                _decrypt_file(QDIR / f"{sha}.qtn", tmp, sha)
+                h = hashlib.sha256()
+                with open(tmp, "rb") as f:
+                    for c in iter(lambda: f.read(1 << 20), b""):
+                        h.update(c)
+                jobs.append({"sha": sha, "src": str(tmp), "dst": str(_target(sha)), "sha256": h.hexdigest()})
+            elevate.run("place", files=[{k: j[k] for k in ("src", "dst", "sha256")} for j in jobs])
+        except elevate.Cancelled:
+            reason = "autorisation administrateur refusée"
+        except (OSError, ValueError) as e:
+            reason = explain(e)
+        finally:
+            for j in jobs:
+                Path(j["src"]).unlink(missing_ok=True)
+        placed = {j["sha"]: Path(j["dst"]) for j in jobs if os.path.exists(j["dst"])}
+        for sha in waiting:
+            if sha in placed:
+                delete(sha)
+            res[sha] = (placed.get(sha), None if sha in placed else reason)
+    return [(s, *res[s]) for s in shas]
 
 
 def delete(sha):
