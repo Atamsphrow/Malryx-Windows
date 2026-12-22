@@ -85,6 +85,16 @@ def info(parent, title, text):
     QMessageBox.information(parent, title, text)
 
 
+def offer_admin(page, title, text):
+    """Action refusée faute de droits : proposer de relancer Malryx en administrateur (au lieu d'un simple échec)."""
+    from .. import winsys
+    if winsys.IS_WIN and not winsys.is_admin():
+        if confirm(page, title, f"{text}\n\nRelancer Malryx en administrateur ?", "Relancer"):
+            page.app.relaunch_admin()
+    else:
+        info(page, title, text)
+
+
 def format_report(rep, indent=""):
     """Dictionnaire de rapport → texte lisible (clé : valeur, listes et sous-dictionnaires indentés)."""
     out = []
@@ -141,7 +151,9 @@ class DetailDialog(QDialog):
         v.addLayout(h)
         for k, val in (("Élément", r.get("package") or r.get("path")), ("SHA-256", r.get("sha256") or "—"),
                        ("Taille", f"{r['size'] / 1e6:.2f} Mo" if r.get("size") else "—"),
-                       ("Détecté le", fmt_date(r.get("time") or r.get("date")))):
+                       ("Détecté le", fmt_date(r.get("time") or r.get("date"))), ("Action", r.get("action"))):
+            if k == "Action" and not val:
+                continue
             row = QHBoxLayout()
             kl = label(k, muted=True); kl.setFixedWidth(90)
             vl = QLabel(str(val)); vl.setWordWrap(True); vl.setTextInteractionFlags(Qt.TextSelectableByMouse)

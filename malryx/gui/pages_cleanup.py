@@ -7,10 +7,10 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QCheckBox, QComboBox, QHBoxLayout, QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget
 
-from .. import cleaner, diskspace, winsys
+from .. import cleaner, diskspace, elevate, winsys
 from .common import Page, btn, confirm, info
 from .theme import C, icon
-from .widgets import Table, label
+from .widgets import SelectAll, Table, label
 from .workers import TaskWorker
 
 H = cleaner.human
@@ -19,6 +19,7 @@ H = cleaner.human
 class CleanupPage(Page):
     def __init__(self, app):
         super().__init__(app, "Nettoyage", "Libérez de l'espace disque sans toucher à vos documents", scroll=False)
+        self.j_before = ""
         self.tabs = QTabWidget()
         self.tabs.addTab(self._junk(), "Fichiers inutiles")
         self.tabs.addTab(self._dups(), "Doublons")
@@ -47,19 +48,36 @@ class CleanupPage(Page):
         self.j_deep = QCheckBox("Nettoyage approfondi"); self.j_deep.setToolTip(
             "Ajoute Windows.old, journaux de Windows, cache de distribution, vidages mémoire et composants obsolètes (DISM). Administrateur requis.")
         top.addWidget(self.j_deep)
-        self.j_an = btn("Analyser", "search", slot=self._junk_scan)
+        self.j_an = btn("Analyser", "search", slot=lambda: self._junk_scan())
         self.j_go = btn("  Nettoyer", "trash", "Primary", slot=self._junk_clean); self.j_go.setEnabled(False)
-        top.addWidget(self.j_an); top.addWidget(self.j_go)
         v.addLayout(top)
         self.j_table = Table(["", "Catégorie", "Fichiers", "Taille", "Type"], stretch_col=1)
+        self.j_all = SelectAll(self.j_table)
+        for b in (self.j_an, self.j_all, self.j_go):
+            top.addWidget(b)
         self.j_table.setColumnWidth(0, 34)
         v.addWidget(self.j_table, 1)
         return w
 
-    def _junk_scan(self):
+    def _junk_scan(self, before=""):
+        self.j_before = before or ""            # résultat du nettoyage, gardé affiché après la nouvelle analyse
         self.j_an.setEnabled(False); self.j_info.setText("Analyse…")
         self._jw = TaskWorker(lambda progress: cleaner.analyse(self.j_deep.isChecked()))
         self._jw.result.connect(self._junk_list); self._jw.start()
+
+    def _recycle(self, title, paths, button, then):
+        """Corbeille en arrière-plan (la demande d'autorisation de Windows ne doit pas figer la fenêtre)."""
+        button.setEnabled(False)
+
+        def done(r):
+            button.setEnabled(True)
+            if isinstance(r, Exception):
+                info(self, title, str(r)); return
+            self.app.log(f"{title} : {r[0]} fichier(s) envoyé(s) à la Corbeille")
+            info(self, title, f"{r[0]} fichier(s) envoyé(s) à la Corbeille." + diskspace.explain_errors(r[1]))
+            then()
+        self._rw = TaskWorker(diskspace.recycle_all, paths)
+        self._rw.result.connect(done); self._rw.start()
 
     def _junk_list(self, res):
         self.j_an.setEnabled(True)
@@ -72,23 +90,26 @@ class CleanupPage(Page):
                                       c.get("note") or H(c["size"]), "Approfondi" if c.get("deep") else "Standard"], data=c)
             self._checkable(self.j_table, r, (c["size"] > 0 or c.get("note")) and "Windows Update" not in c["name"])
             total += c["size"]
-        self.j_info.setText(f"{H(total)} peuvent être libérés.")
+        self.j_info.setText(f"{self.j_before}{H(total)} peuvent être libérés.")
         self.j_go.setEnabled(True)
 
     def _junk_clean(self):
         names = [d["name"] for d in self._checked(self.j_table)]
-        if not names or not confirm(self, "Nettoyage", f"Supprimer définitivement les fichiers de {len(names)} catégorie(s) ?", "Nettoyer"):
+        ask = "\n\nWindows vous demandera l'autorisation pour nettoyer ses propres dossiers." if (
+            elevate.available() and any(map(cleaner.wants_admin, names))) else ""
+        if not names or not confirm(self, "Nettoyage", f"Supprimer définitivement les fichiers de {len(names)} catégorie(s) ?{ask}", "Nettoyer"):
             return
-        if any("Windows.old" in n or "DISM" in n for n in names) and not winsys.is_admin():
-            info(self, "Nettoyage approfondi", "Windows.old et les composants obsolètes nécessitent les droits administrateur "
-                 "(Réglages → Relancer en administrateur). Les autres catégories vont être nettoyées.")
         self.j_go.setEnabled(False)
-        self._jw2 = TaskWorker(cleaner.clean, names)
+        self.j_an.setEnabled(False)
+        self._jw2 = TaskWorker(cleaner.clean_all, names)
         self._jw2.progress.connect(self.j_info.setText)
-        self._jw2.result.connect(lambda n: (self.j_info.setText(f"{H(n) if not isinstance(n, Exception) else n} libérés."),
-                                            self.app.log(f"Nettoyage : {H(n) if not isinstance(n, Exception) else n}"),
-                                            self._junk_scan()))
+        self._jw2.result.connect(self._junk_done)
         self._jw2.start()
+
+    def _junk_done(self, r):
+        msg = f"Échec : {r}" if isinstance(r, Exception) else f"{H(r[0])} libérés" + (f" · {r[1]}" if r[1] else "")
+        self.app.log(f"Nettoyage : {msg}")
+        self._junk_scan(msg + ". ")
 
     # ------------------------------------------------------------------ doublons
     def _dups(self):
@@ -97,13 +118,16 @@ class CleanupPage(Page):
         self.d_info = label("Recherche les fichiers identiques (contenu, pas seulement le nom) dans Bureau, Documents, "
                             "Téléchargements, Images, Vidéos et Musique. Le plus ancien de chaque groupe est conservé.",
                             muted=True, wrap=True)
-        top.addWidget(self.d_info, 1)
+        v.addWidget(self.d_info); top.addStretch()
         top.addWidget(btn("Ajouter un dossier", "folder", slot=self._dup_folder))
         self.d_an = btn("Rechercher", "search", slot=self._dup_scan)
         self.d_go = btn("  Supprimer les copies cochées", "trash", "Primary", slot=self._dup_clean); self.d_go.setEnabled(False)
-        top.addWidget(self.d_an); top.addWidget(self.d_go)
         v.addLayout(top)
-        self.d_tree = QTreeWidget(); self.d_tree.setHeaderLabels(["Fichier", "Taille", "Modifié le"])
+        self.d_tree = QTreeWidget()
+        self.d_all = SelectAll(self.d_tree, keep=lambda it: it.data(0, Qt.UserRole + 1))      # jamais l'original
+        for b in (self.d_an, self.d_all, self.d_go):
+            top.addWidget(b)
+        self.d_tree.setHeaderLabels(["Fichier", "Taille", "Modifié le"])
         self.d_tree.setColumnWidth(0, 650)
         self.d_tree.setStyleSheet(f"QTreeWidget{{background:{C['card']};border:1px solid {C['border']};border-radius:12px}}"
                                   f"QHeaderView::section{{background:{C['card']};color:{C['muted']};border:none;padding:8px}}")
@@ -140,7 +164,7 @@ class CleanupPage(Page):
                 except OSError:
                     mt = ""
                 ch = QTreeWidgetItem([f, H(g["size"]), mt])
-                ch.setData(0, Qt.UserRole, f)
+                ch.setData(0, Qt.UserRole, f); ch.setData(0, Qt.UserRole + 1, f == g["keep"])
                 ch.setCheckState(0, Qt.Unchecked if f == g["keep"] else Qt.Checked)
                 if f == g["keep"]:
                     ch.setForeground(0, QColor(C["ok"])); ch.setToolTip(0, "Original conservé (le plus ancien)")
@@ -164,25 +188,23 @@ class CleanupPage(Page):
         if guard:
             msg += f"\n\n{len(guard)} groupe(s) étaient entièrement cochés : un exemplaire de chacun est conservé."
         if confirm(self, "Doublons", msg, "Supprimer"):
-            ok, err = diskspace.recycle(files)
-            self.app.log(f"Doublons : {ok} copie(s) envoyée(s) à la Corbeille")
-            info(self, "Doublons", f"{ok} copie(s) envoyée(s) à la Corbeille." + (f"\n{len(err)} impossible(s) (fichier ouvert ?)." if err else ""))
-            self._dup_scan()
+            self._recycle("Doublons", files, self.d_go, self._dup_scan)
 
     # ------------------------------------------------------------------ gros fichiers
     def _big(self):
         w, v = self._box()
         top = QHBoxLayout()
         self.b_info = label("Les plus gros fichiers de votre dossier personnel et des autres disques.", muted=True, wrap=True)
-        top.addWidget(self.b_info, 1)
+        v.addWidget(self.b_info); top.addStretch()
         self.b_min = QComboBox(); self.b_min.addItems(["> 100 Mo", "> 500 Mo", "> 1 Go"]); self.b_min.setCurrentIndex(0)
         top.addWidget(self.b_min)
         self.b_an = btn("Rechercher", "search", slot=self._big_scan)
         top.addWidget(self.b_an)
         top.addWidget(btn("Ouvrir l'emplacement", "folder", slot=lambda: self._loc(self.b_table)))
-        top.addWidget(btn("  Corbeille", "trash", "Primary", slot=self._big_clean))
         v.addLayout(top)
-        self.b_table = Table(["", "Fichier", "Taille", "Dernière utilisation"], stretch_col=1)
+        self.b_table = Table(["", "Fichier", "Taille", "Dernière utilisation"], stretch_col=1, path_col=1)
+        self.b_go = btn("  Corbeille", "trash", "Primary", slot=self._big_clean)
+        top.addWidget(SelectAll(self.b_table)); top.addWidget(self.b_go)
         self.b_table.setColumnWidth(0, 34)
         v.addWidget(self.b_table, 1)
         return w
@@ -210,9 +232,7 @@ class CleanupPage(Page):
     def _big_clean(self):
         sel = self._checked(self.b_table)
         if sel and confirm(self, "Gros fichiers", f"Envoyer {len(sel)} fichier(s) ({H(sum(f['size'] for f in sel))}) à la Corbeille ?", "Supprimer"):
-            ok, err = diskspace.recycle([f["path"] for f in sel])
-            info(self, "Gros fichiers", f"{ok} fichier(s) envoyé(s) à la Corbeille.")
-            self._big_scan()
+            self._recycle("Gros fichiers", [f["path"] for f in sel], self.b_go, self._big_scan)
 
     def _loc(self, table):
         sel = table.selected_data()
@@ -225,13 +245,14 @@ class CleanupPage(Page):
         top = QHBoxLayout()
         self.l_info = label("Dossiers et clés de registre laissés par des logiciels désinstallés, inutilisés depuis plus de 90 jours. "
                             "Tout est sauvegardé avant suppression (Corbeille + export .reg).", muted=True, wrap=True)
-        top.addWidget(self.l_info, 1)
+        v.addWidget(self.l_info); top.addStretch()
         self.l_an = btn("Rechercher", "search", slot=self._left_scan)
         top.addWidget(self.l_an)
         top.addWidget(btn("Ouvrir l'emplacement", "folder", slot=lambda: self._loc(self.l_table)))
-        top.addWidget(btn("  Supprimer la sélection", "trash", "Primary", slot=self._left_clean))
         v.addLayout(top)
-        self.l_table = Table(["", "Type", "Emplacement", "Taille", "Inutilisé depuis"], stretch_col=2)
+        self.l_table = Table(["", "Type", "Emplacement", "Taille", "Inutilisé depuis"], stretch_col=2, path_col=2)
+        self.l_go = btn("  Supprimer la sélection", "trash", "Primary", slot=self._left_clean)
+        top.addWidget(SelectAll(self.l_table)); top.addWidget(self.l_go)
         self.l_table.setColumnWidth(0, 34)
         v.addWidget(self.l_table, 1)
         return w
@@ -260,9 +281,17 @@ class CleanupPage(Page):
         sel = self._checked(self.l_table)
         if sel and confirm(self, "Restes de désinstallation", f"Supprimer {len(sel)} élément(s) ?\n"
                            "Les dossiers vont à la Corbeille et les clés de registre sont exportées dans le dossier de Malryx.", "Supprimer", True):
-            ok, err = diskspace.remove_leftovers(sel)
-            info(self, "Restes de désinstallation", f"{ok} élément(s) supprimé(s)." + (f"\n{len(err)} impossible(s) : droits administrateur ?" if err else ""))
-            self._left_scan()
+            self.l_go.setEnabled(False)
+            self._lw2 = TaskWorker(diskspace.remove_leftovers, sel)
+            self._lw2.progress.connect(self.l_info.setText)
+            self._lw2.result.connect(self._left_done); self._lw2.start()
+
+    def _left_done(self, r):
+        self.l_go.setEnabled(True)
+        if isinstance(r, Exception):
+            info(self, "Restes de désinstallation", str(r)); return
+        info(self, "Restes de désinstallation", f"{r[0]} élément(s) supprimé(s)." + diskspace.explain_errors(r[1]))
+        self._left_scan()
 
     def on_show(self):
         pass

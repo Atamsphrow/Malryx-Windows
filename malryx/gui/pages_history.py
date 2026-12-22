@@ -7,7 +7,8 @@ from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QPlainTextEdit, QTabWidg
 
 from .. import history, quarantine
 from .common import DetailDialog, Page, btn, confirm, fmt_date, info
-from .widgets import Card, Table, label
+from .widgets import SelectAll, Table, label
+from .workers import TaskWorker
 
 
 class HistoryPage(Page):
@@ -33,10 +34,11 @@ class HistoryPage(Page):
     def _quar(self):
         bar = QHBoxLayout()
         self.q_info = label("", muted=True); bar.addWidget(self.q_info); bar.addStretch()
+        self.q_table = Table(["Date", "Menace", "Emplacement d'origine", "Taille"], stretch_col=2, path_col=2)
+        bar.addWidget(SelectAll(self.q_table))
         bar.addWidget(btn("Restaurer", "restore", slot=self._restore))
         bar.addWidget(btn("Supprimer", "trash", "Danger", slot=self._delete))
         bar.addWidget(btn("Tout supprimer", slot=self._delete_all))
-        self.q_table = Table(["Date", "Menace", "Emplacement d'origine", "Taille"], stretch_col=2)
         self.q_table.cellDoubleClicked.connect(lambda r, _: DetailDialog(self, {**self.q_table.item(r, 0).data(Qt.UserRole),
                                                                                 "verdict": "EN QUARANTAINE"}).exec())
         return self._wrap(self.q_table, bar=bar)
@@ -46,15 +48,26 @@ class HistoryPage(Page):
         if not sel or not confirm(self, "Restaurer", "Restaurer ces fichiers à leur emplacement d'origine ?\n"
                                   "Ils pourront à nouveau s'exécuter.", "Restaurer", True):
             return
-        for _, m in sel:
-            try:
-                p = quarantine.restore(m["sha256"])
-                history.add("Quarantaine", m, f"restauré vers {p}")
-                if confirm(self, "Liste autorisée", f"Ajouter {Path(p).name} à la liste autorisée pour ne plus le signaler ?", "Ajouter"):
-                    self.app.settings["exclusions"] = self.app.settings["exclusions"] + [str(p)]
-            except OSError as e:
-                info(self, "Restaurer", str(e))
+        metas = {m["sha256"]: m for _, m in sel}
+        self.tabs.setEnabled(False)
+        self._rw = TaskWorker(quarantine.restore_many, list(metas))
+        self._rw.progress.connect(self.q_info.setText)
+        self._rw.result.connect(lambda res: self._restored(metas, res)); self._rw.start()
+
+    def _restored(self, metas, res):
+        self.tabs.setEnabled(True)
         self.on_show()
+        if isinstance(res, Exception):
+            info(self, "Restaurer", str(res)); return
+        ok = [(s, p) for s, p, _ in res if p]
+        fails = [f"• {Path(metas[s]['original']).name} : {why}" for s, p, why in res if not p]
+        for s, p in ok:
+            history.add("Quarantaine", metas[s], f"restauré vers {p}")
+        if fails:
+            info(self, "Restaurer", f"{len(fails)} élément(s) non restauré(s) :\n" + "\n".join(fails[:6]))
+        names = ", ".join(p.name for _, p in ok[:3]) + (f" et {len(ok) - 3} autre(s)" if len(ok) > 3 else "")
+        if ok and confirm(self, "Liste autorisée", f"Ajouter {names} à la liste autorisée pour ne plus le(s) signaler ?", "Ajouter"):
+            self.app.settings["exclusions"] = self.app.settings["exclusions"] + [str(p) for _, p in ok]
 
     def _delete(self):
         sel = self.q_table.selected_data()
@@ -76,7 +89,7 @@ class HistoryPage(Page):
         bar = QHBoxLayout(); bar.addStretch()
         bar.addWidget(btn("Exporter", "download", slot=self._export))
         bar.addWidget(btn("Effacer l'historique", "trash", slot=self._clear_hist))
-        self.h_table = Table(["Date", "Source", "Menace", "Élément", "Action"], stretch_col=3)
+        self.h_table = Table(["Date", "Source", "Menace", "Élément", "Action"], stretch_col=3, path_col=3)
         self.h_table.cellDoubleClicked.connect(lambda r, _: DetailDialog(self, self.h_table.item(r, 0).data(Qt.UserRole)).exec())
         return self._wrap(self.h_table, bar=bar)
 
@@ -127,8 +140,9 @@ class HistoryPage(Page):
         bar.addWidget(label("Les éléments de cette liste ne sont jamais analysés ni signalés.", muted=True)); bar.addStretch()
         bar.addWidget(btn("Ajouter un dossier", "plus", slot=self._allow_dir))
         bar.addWidget(btn("Ajouter un fichier", "plus", slot=self._allow_file))
-        bar.addWidget(btn("Retirer", "minus", slot=self._allow_rm))
         self.a_table = Table(["Élément autorisé"], stretch_col=0)
+        bar.addWidget(SelectAll(self.a_table))
+        bar.addWidget(btn("Retirer", "minus", slot=self._allow_rm))
         return self._wrap(self.a_table, bar=bar)
 
     def _allow_dir(self):

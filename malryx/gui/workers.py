@@ -7,7 +7,7 @@ from concurrent.futures import ALL_COMPLETED, FIRST_COMPLETED, ThreadPoolExecuto
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import QThread, QTimer, Signal
 
 from .. import winsys
 from ..engine import MALWARE, PERSONAL_DIRS, SUSPECT, is_interesting, is_noisy
@@ -22,7 +22,33 @@ STAGES = {
 }
 
 
-class ScanWorker(QThread):
+_ALIVE = set()
+
+
+class Worker(QThread):
+    """Fil gardé en mémoire jusqu'à sa vraie fin : recharger une page avant la fin du chargement précédent remplace
+    la référence, et Qt ferme brutalement l'application si un QThread est détruit pendant qu'il tourne."""
+    def start(self, *a):
+        _ALIVE.add(self)
+        self.finished.connect(self._release)
+        super().start(*a)
+
+    def _release(self):
+        self.wait()
+        QTimer.singleShot(0, lambda: _ALIVE.discard(self))
+
+
+def busy(worker, again):
+    """Chargement déjà en cours ? Si oui, `again` sera appelé une seule fois à la fin, au lieu d'empiler les chargements."""
+    if worker is None or not worker.isRunning():
+        return False
+    if not getattr(worker, "again", None):
+        worker.again = again
+        worker.finished.connect(lambda: QTimer.singleShot(0, again))
+    return True
+
+
+class ScanWorker(Worker):
     progress = Signal(int, int, str)     # fait, total, élément courant
     stage = Signal(int, str)             # index, "running" | "done"
     found = Signal(dict)                 # résultat MALVEILLANT / SUSPECT
@@ -206,7 +232,7 @@ class ScanWorker(QThread):
                         "seconds": time.time() - t0, "cancelled": self._cancel, "mode": self.mode})
 
 
-class AndroidScanWorker(QThread):
+class AndroidScanWorker(Worker):
     progress = Signal(int, int, str)
     found = Signal(dict)
     done = Signal(dict)
@@ -254,7 +280,7 @@ class AndroidScanWorker(QThread):
                         "seconds": time.time() - t0, "cancelled": self._cancel})
 
 
-class FuncWorker(QThread):
+class FuncWorker(Worker):
     """Exécute une fonction quelconque en arrière-plan."""
     result = Signal(object)
     line = Signal(str)
@@ -270,7 +296,7 @@ class FuncWorker(QThread):
             self.result.emit(e)
 
 
-class TaskWorker(QThread):
+class TaskWorker(Worker):
     """Fonction longue avec messages de progression : fn(*args, progress=callback)."""
     progress = Signal(str)
     result = Signal(object)
@@ -293,7 +319,7 @@ class TaskWorker(QThread):
             self.result.emit(e)
 
 
-class PcScanWorker(QThread):
+class PcScanWorker(Worker):
     step = Signal(str, int, int)
     done = Signal(object)
 

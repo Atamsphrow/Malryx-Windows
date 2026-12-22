@@ -1,8 +1,8 @@
 """Composants visuels : bouclier animé, interrupteur, cartes, tableaux."""
-from PySide6.QtCore import Property, QEasingCurve, QPointF, QPropertyAnimation, QRectF, Qt, Signal
+from PySide6.QtCore import Property, QEasingCurve, QPointF, QPropertyAnimation, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPen, QRadialGradient
-from PySide6.QtWidgets import (QAbstractItemView, QFrame, QHBoxLayout, QHeaderView, QLabel, QSizePolicy,
-                               QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QAbstractItemView, QFrame, QHBoxLayout, QHeaderView, QLabel, QPushButton, QSizePolicy, QStyledItemDelegate,
+                               QTableWidget, QTableWidgetItem, QTreeWidget, QVBoxLayout, QWidget)
 
 from .theme import C, VERDICT_COLORS, pixmap
 
@@ -44,7 +44,8 @@ class Toggle(QWidget):
         self.setCursor(Qt.PointingHandCursor)
         self._checked = checked
         self._pos = 1.0 if checked else 0.0
-        self.anim = QPropertyAnimation(self, b"pos", self)
+        # surtout pas « pos » : c'est déjà la position du widget dans Qt, l'animation déplacerait l'interrupteur
+        self.anim = QPropertyAnimation(self, b"knob", self)
         self.anim.setDuration(160)
         self.anim.setEasingCurve(QEasingCurve.OutCubic)
 
@@ -74,7 +75,7 @@ class Toggle(QWidget):
         self._pos = v
         self.update()
 
-    pos = Property(float, _get, _set)
+    knob = Property(float, _get, _set)
 
     def paintEvent(self, _):
         p = QPainter(self)
@@ -230,8 +231,19 @@ class EngineRow(QWidget):
         self.setToolTip(tip)
 
 
+class _PathDelegate(QStyledItemDelegate):
+    """Chemin trop long : coupé au MILIEU, le nom du fichier reste lisible."""
+    def initStyleOption(self, option, index):
+        super().initStyleOption(option, index)
+        option.textElideMode = Qt.ElideMiddle
+
+
 class Table(QTableWidget):
-    def __init__(self, headers, stretch_col=None, parent=None):
+    """Colonnes à la largeur de leur contenu, sans jamais écraser la colonne extensible : un texte très long
+    dans une autre colonne est coupé par « … » (texte complet dans l'infobulle et la fiche de détail)."""
+    STRETCH_MIN = 0.30          # part de la largeur toujours réservée à la colonne extensible
+
+    def __init__(self, headers, stretch_col=None, parent=None, path_col=None):
         super().__init__(0, len(headers), parent)
         self.setHorizontalHeaderLabels(headers)
         self.verticalHeader().hide()
@@ -243,11 +255,38 @@ class Table(QTableWidget):
         self.verticalHeader().setDefaultSectionSize(36)
         hh = self.horizontalHeader()
         hh.setHighlightSections(False)
-        hh.setSectionResizeMode(QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(QHeaderView.Fixed)
         if stretch_col is not None:
             hh.setSectionResizeMode(stretch_col, QHeaderView.Stretch)
         hh.setStretchLastSection(stretch_col is None)
         self.setSortingEnabled(False)
+        self.stretch_col = len(headers) - 1 if stretch_col is None else stretch_col
+        if path_col is not None:
+            self.setItemDelegateForColumn(path_col, _PathDelegate(self))
+        self._fit_timer = QTimer(self); self._fit_timer.setSingleShot(True); self._fit_timer.setInterval(0)
+        self._fit_timer.timeout.connect(self.fit_columns)
+        for sig in (self.model().rowsInserted, self.model().rowsRemoved, self.model().dataChanged):
+            sig.connect(lambda *_: self._fit_timer.start())
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.fit_columns()
+
+    def fit_columns(self):
+        hh = self.horizontalHeader()
+        want = {c: max(self.sizeHintForColumn(c), hh.sectionSizeHint(c))
+                for c in range(self.columnCount()) if c != self.stretch_col}
+        for c in want:                      # boutons placés dans les cellules : jamais rognés
+            for r in range(self.rowCount()):
+                b = self.cellWidget(r, c)
+                if b:
+                    b.ensurePolished(); want[c] = max(want[c], b.sizeHint().width() + 16)     # + marges de la cellule
+        left = int(self.viewport().width() * (1 - self.STRETCH_MIN))
+        # les colonnes étroites gardent leur largeur ; les plus larges se partagent équitablement le reste
+        for i, c in enumerate(sorted(want, key=want.get)):
+            w = min(want[c], max(40, left // (len(want) - i)))
+            self.setColumnWidth(c, w)
+            left -= w
 
     def add_row(self, values, data=None, verdict_col=None):
         r = self.rowCount()
@@ -270,6 +309,60 @@ class Table(QTableWidget):
 
     def all_data(self):
         return [(r, self.item(r, 0).data(Qt.UserRole)) for r in range(self.rowCount()) if self.item(r, 0)]
+
+
+class SelectAll(QPushButton):
+    """« Tout sélectionner » / « Tout désélectionner » pour un tableau ou un arbre de résultats.
+    Agit sur les cases à cocher s'il y en a, sinon sur la sélection des lignes. Le texte suit l'état réel."""
+    def __init__(self, view, keep=None):
+        super().__init__("Tout sélectionner")
+        self.view, self.keep = view, keep or (lambda it: False)     # keep : éléments jamais cochés d'office
+        self.setCursor(Qt.PointingHandCursor)
+        self.setMinimumWidth(self.fontMetrics().horizontalAdvance("Tout désélectionner") + 40)
+        self._t = QTimer(self); self._t.setSingleShot(True); self._t.setInterval(0)
+        self._t.timeout.connect(self.refresh)
+        m = view.model()
+        for sig in (m.rowsInserted, m.rowsRemoved, m.dataChanged, m.modelReset, view.itemSelectionChanged):
+            sig.connect(lambda *_: self._t.start())
+        self.clicked.connect(self._toggle)
+        self.refresh()
+
+    def _boxes(self):
+        v = self.view
+        if isinstance(v, QTreeWidget):
+            its = [v.topLevelItem(i).child(j) for i in range(v.topLevelItemCount()) for j in range(v.topLevelItem(i).childCount())]
+            return [i for i in its if not self.keep(i)]
+        its = [v.item(r, 0) for r in range(v.rowCount())]
+        return [i for i in its if i and i.data(Qt.CheckStateRole) is not None and i.flags() & Qt.ItemIsUserCheckable]
+
+    @staticmethod
+    def _on(it):
+        return Qt.CheckState(it.checkState(0) if hasattr(it, "childCount") else it.checkState()) == Qt.Checked
+
+    def _all(self):
+        if self.by_box:
+            return all(map(self._on, self.boxes))
+        return len(self.view.selectionModel().selectedRows()) == self.view.rowCount()
+
+    def refresh(self):
+        v = self.view
+        self.boxes = self._boxes()
+        self.by_box = isinstance(v, QTreeWidget) or v.horizontalHeaderItem(0).text() == ""
+        n = len(self.boxes) if self.by_box else sum(bool(d) for _, d in v.all_data())
+        self.setEnabled(n > 0)
+        self.setText("Tout désélectionner" if n and self._all() else "Tout sélectionner")
+
+    def _toggle(self):
+        self.refresh()
+        on = not self._all()
+        if self.by_box:
+            for it in self.boxes:
+                it.setCheckState(*((0,) if hasattr(it, "childCount") else ()), Qt.Checked if on else Qt.Unchecked)
+        elif on:
+            self.view.selectAll(); self.view.setFocus()
+        else:
+            self.view.clearSelection()
+        self.refresh()
 
 
 class EmptyState(QWidget):

@@ -67,7 +67,7 @@ class DashboardPage(Page):
         c1.lay.addWidget(label("Dernière analyse", muted=True)); c1.lay.addWidget(self.last_scan)
         c1.lay.addWidget(label("Prochaine analyse planifiée", muted=True)); c1.lay.addWidget(self.next_scan)
         c1.lay.addStretch()
-        r = QHBoxLayout()
+        r = QVBoxLayout(); r.setSpacing(8)
         r.addWidget(btn("Analyse complète", "disk", slot=lambda: app.start_scan("complète")))
         r.addWidget(btn("Personnalisée", "folder", slot=lambda: app.go("scan")))
         c1.lay.addLayout(r)
