@@ -134,6 +134,12 @@ if (Test-Path "$sig\yara-forge-core.zip") {
     Remove-Item "$sig\yara" -Recurse -Force -ErrorAction SilentlyContinue
     Expand-Archive "$sig\yara-forge-core.zip" -DestinationPath "$sig\yara" -Force
 }
+# liste de la Protection Web : la plus récente, sinon celle du pack. Sans liste, la protection ne pourrait pas s'activer.
+python tools\build_signatures.py --web-only --out $sig
+if ($LASTEXITCODE -ne 0) { Write-Warning "Liste de la Protection Web non téléchargée : celle du pack est utilisée si elle existe." }
+if (-not (Test-Path "$sig\web-blocklist.txt")) {
+    throw "Liste de la Protection Web absente : vérifiez les adresses SOURCES de malryx\webprotect.py."
+}
 if (Test-Path "$sig\web-blocklist.txt") {
     New-Item -ItemType Directory -Force -Path "$vendor\blocklist" | Out-Null
     Copy-Item "$sig\web-blocklist.txt" "$vendor\blocklist\hosts.txt" -Force

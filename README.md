@@ -68,9 +68,9 @@ Chaque fichier du miroir est vérifié par SHA-256. Les bases ClamAV portent en 
 ## Obtenir Malryx.exe
 
 ### Option A : GitHub Actions (aucune installation sur ton PC)
-1. Ce code vit sur la branche **`opus-qt-3.0.3`** du dépôt **public** `Atamsphrow/Malryx-Windows` (branche d'essai de la réécriture Qt, séparée du `main` Flutter). Le dépôt doit être public pour que l'application télécharge les signatures sans authentification :
+1. Ce code vit sur la branche **`opus-qt-3.0.4`** du dépôt **public** `Atamsphrow/Malryx-Windows` (branche d'essai de la réécriture Qt, séparée du `main` Flutter). Le dépôt doit être public pour que l'application télécharge les signatures sans authentification :
    ```bash
-   git clone --branch opus-qt-3.0.3 https://github.com/Atamsphrow/Malryx-Windows.git
+   git clone --branch opus-qt-3.0.4 https://github.com/Atamsphrow/Malryx-Windows.git
    ```
    Ne jamais pousser ce code vers `Atamsphrow/Malryx` (dépôt Linux, autre projet).
 2. **Clé de signature des packs** : `python tools/gen_pack_key.py`, committe `malryx/pack_pubkey.txt`, puis ajoute le secret `MALRYX_PACK_KEY` (voir plus bas).
@@ -229,7 +229,7 @@ Les fichiers sont chiffrés en **AES-256-GCM**, par blocs de 4 Mo authentifiés 
 ## Composants tiers
 - **ClamAV** © Cisco Systems (GPL v2). Sources : https://github.com/Cisco-Talos/clamav
 - **Android Platform-Tools / ADB** © Google (Apache 2.0)
-- **URLhaus** © abuse.ch (CC0)
+- **URLhaus** © abuse.ch (CC0), par la liste [urlhaus-filter](https://gitlab.com/malware-filter/urlhaus-filter) (CC0 / MIT)
 - **YARA** © VirusTotal (BSD-3), **Qt / PySide6** (LGPL v3), **watchdog** (Apache 2.0), **psutil** (BSD-3)
 
 Si tu distribues l'exe avec ClamAV embarqué, mentionne la licence GPL de ClamAV et le lien vers ses sources (c'est fait ci-dessus).

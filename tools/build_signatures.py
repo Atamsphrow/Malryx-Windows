@@ -140,8 +140,10 @@ def step_clamav(out):
 
 
 def step_web(out):
-    blob = get("https://urlhaus.abuse.ch/downloads/hostfile/")
-    (out / "web-blocklist.txt").write_bytes(blob)
+    from malryx import webprotect   # mêmes sources et même contrôle que l'application
+    found = webprotect.fetch_list()
+    (out / "web-blocklist.txt").write_text("\n".join(sorted(found)) + "\n", encoding="utf-8", newline="\n")
+    print(f"Protection Web : {len(found)} domaines")
 
 
 def main():
@@ -149,8 +151,12 @@ def main():
     ap.add_argument("--out", default="signatures")
     ap.add_argument("--clamav", action="store_true", help="inclure les bases ClamAV (cvdupdate)")
     ap.add_argument("--pack", action="store_true", help="produire aussi le pack hors ligne malryx-signatures-AAAAMMJJ.zip")
+    ap.add_argument("--web-only", action="store_true", help="seulement la liste de la Protection Web (utilisé par build.ps1)")
     a = ap.parse_args()
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
+    if a.web_only:
+        step_web(out)
+        return
     sources, versions = step_hashes(out), {}
     try:
         sources.append(step_yara(out))

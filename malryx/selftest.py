@@ -98,6 +98,15 @@ def check_binaries():
     return out
 
 
+def check_web_list():
+    """Liste de la Protection Web livrée avec l'application : sans elle, la protection ne peut pas s'activer hors ligne."""
+    from . import webprotect
+    n = webprotect.embedded_count()
+    if n < webprotect.MIN_DOMAINS and FROZEN:
+        raise AssertionError(f"liste des sites malveillants absente ou incomplète ({n} domaines)")
+    return n
+
+
 def system_checks(app):
     """Chaque fonction système de Malryx, en lecture seule."""
     from . import audit, cleaner, diskspace, network, packs, performance, privacy, webprotect, winsys
@@ -117,6 +126,7 @@ def system_checks(app):
         ("privacy.browser_traces", lambda: len(privacy.browser_traces())),
         ("network.wifi_status", network.wifi_status), ("network.any_connection", network.any_connection),
         ("kernel.driver_loaded", KernelClient.driver_loaded),
+        ("Protection Web : liste embarquée", check_web_list),
         ("webprotect.is_enabled", webprotect.is_enabled), ("webprotect.domains", lambda: len(webprotect.domains())),
         ("webprotect.foreign_entries", lambda: len(webprotect.foreign_entries())),
         ("diskspace.installed_programs", lambda: len(diskspace.installed_programs())),
