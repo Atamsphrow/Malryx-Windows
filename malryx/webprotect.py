@@ -1,6 +1,8 @@
 """Protection Web : bloque les domaines de distribution de malwares / hameçonnage via le fichier hosts.
 
-La liste embarquée provient d'URLhaus (abuse.ch) et peut être mise à jour depuis l'application.
+La liste provient d'URLhaus (abuse.ch). abuse.ch a retiré son fichier hosts public (HTTP 410) : Malryx utilise
+celui du projet urlhaus-filter (CC0/MIT), refait deux fois par jour et débarrassé des grands sites légitimes.
+Une liste est embarquée dans l'application et peut être mise à jour depuis la page Protection.
 Modifier le fichier hosts nécessite les droits administrateur.
 """
 import os
@@ -13,7 +15,13 @@ from .paths import IS_WIN, data_dir, resource
 
 HOSTS = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "drivers" / "etc" / "hosts" if IS_WIN else Path("/etc/hosts")
 BEGIN, END = "# >>> Malryx Protection Web >>>", "# <<< Malryx Protection Web <<<"
-SOURCES = ["https://urlhaus.abuse.ch/downloads/hostfile/"]
+# même liste à plusieurs adresses : la première qui répond avec un contenu valide est utilisée
+SOURCES = [
+    "https://raw.githubusercontent.com/curbengh/urlhaus-filter/gh-pages/urlhaus-filter-hosts.txt",
+    "https://raw.githubusercontent.com/curbengh/malware-filter/gh-pages/urlhaus-filter-hosts.txt",
+    "https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-hosts.txt",
+]
+MIN_DOMAINS = 50   # en dessous, la réponse n'est pas une vraie liste (page d'erreur, fichier vide…)
 DOMAIN_RE = re.compile(r"^(?:0\.0\.0\.0|127\.0\.0\.1)\s+([a-z0-9.-]+\.[a-z]{2,})\s*$", re.I)
 
 
@@ -47,16 +55,37 @@ def domains():
     return d
 
 
-def update_list():
+def embedded_count():
+    """Nombre de domaines de la liste livrée avec l'application (0 si elle manque)."""
+    p = Path(resource("vendor", "blocklist", "hosts.txt"))
+    return len(_parse(p.read_text(encoding="utf-8", errors="ignore"))) if p.exists() else 0
+
+
+def fetch_list():
+    """Domaines de la première source qui répond correctement. RuntimeError si aucune ne convient."""
     from . import netfetch
-    text = ""
+    errors = []
     for url in SOURCES:
-        with netfetch.open_url(url, timeout=60) as r:
-            text += r.read().decode("utf-8", "ignore") + "\n"
-    found = _parse(text)
-    if len(found) < 50:
-        raise RuntimeError("liste téléchargée invalide")
-    cached_list().write_text("\n".join(sorted(found)), encoding="utf-8")
+        host = url.split("/")[2]
+        try:
+            with netfetch.open_url(url, timeout=30) as r:
+                found = _parse(r.read().decode("utf-8", "ignore"))
+        except netfetch.OfflineError:
+            raise
+        except Exception as e:
+            errors.append(f"{host} : {e}")
+            continue
+        if len(found) >= MIN_DOMAINS:
+            return found
+        errors.append(f"{host} : contenu invalide")
+    raise RuntimeError("aucune source n'a répondu correctement.\n" + "\n".join(errors))
+
+
+def update_list():
+    found = fetch_list()
+    tmp = Path(str(cached_list()) + ".new")
+    tmp.write_text("\n".join(sorted(found)), encoding="utf-8")
+    os.replace(tmp, cached_list())   # l'ancienne liste reste intacte si l'écriture échoue
     return len(found)
 
 

@@ -4,7 +4,7 @@ from datetime import datetime
 from PySide6.QtWidgets import QListWidgetItem, QFileDialog, QHBoxLayout, QInputDialog, QListWidget, QVBoxLayout
 
 from .. import webprotect, winsys
-from .common import Page, btn, confirm, info
+from .common import Page, btn, confirm, info, offer_admin
 from .theme import C, icon
 from .widgets import Card, Table, Toggle, icon_label, label
 from .workers import FuncWorker
@@ -130,20 +130,27 @@ class ProtectionPage(Page):
         self.on_show(); self.app.refresh_all()
 
     def _web_update(self):
-        self.web_info.setText("Téléchargement de la liste URLhaus…")
+        self.web_info.setText("Téléchargement de la liste des sites malveillants…")
         self._w = FuncWorker(webprotect.update_list)
         self._w.result.connect(self._web_updated)
         self._w.start()
 
     def _web_updated(self, r):
+        self.on_show()   # d'abord : la page ne doit pas rester sur « Téléchargement… » derrière le message
         if isinstance(r, Exception):
-            info(self, "Protection Web", f"Mise à jour impossible : {r}")
-        elif webprotect.is_enabled():
+            n = len(webprotect.domains())
+            info(self, "Protection Web", f"Mise à jour impossible : {r}" +
+                 (f"\n\nLa liste actuelle ({n} sites) reste utilisée." if n else ""))
+            return
+        self.app.log(f"Protection Web : liste mise à jour ({r} domaines)")
+        if webprotect.is_enabled():
             try:
                 webprotect.apply(True)
-            except OSError:
-                pass
-        self.on_show()
+            except PermissionError:
+                offer_admin(self, "Protection Web", "La liste est à jour, mais Windows demande les droits administrateur pour "
+                            "l'appliquer. Une fois Malryx relancé, cliquez de nouveau sur « Mettre à jour la liste ».")
+            except OSError as e:
+                info(self, "Protection Web", f"La liste est à jour, mais n'a pas pu être appliquée : {e}")
 
     def _web_add(self):
         d, ok = QInputDialog.getText(self, "Bloquer un site", "Domaine à bloquer (ex. site-dangereux.com) :")
