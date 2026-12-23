@@ -1,9 +1,12 @@
-# Malryx 3.0.4
+# Malryx 3.0.5
 
 ## Corrections
-- **Protection Web** : « Mettre à jour la liste » échouait avec « HTTP Error 410: Gone », et la protection ne pouvait pas s'activer. L'ancienne adresse de la liste a été retirée par abuse.ch. Malryx utilise maintenant la liste urlhaus-filter (données URLhaus), avec plusieurs adresses de secours.
-- **Protection Web hors ligne** : la liste des sites malveillants est de nouveau livrée avec l'application.
-- **Messages** : en cas d'échec, Malryx indique la cause et garde la liste actuelle. Si Windows demande les droits administrateur pour appliquer la liste, Malryx le dit.
+- **Anciens Windows** : l'installateur refuse maintenant les versions trop anciennes (Windows 7, 8, 8.1 et Windows 10 avant la version 1809) avec un message clair. Avant, il pouvait installer Malryx alors que l'application ne pouvait pas démarrer.
+- **Windows 10** : la version de Qt (interface) est limitée à la 6.12, la dernière compatible avec Windows 10. Les prochaines versions de Malryx continueront donc d'y fonctionner.
+
+## Configuration requise
+- Windows 10 (version 1809 ou plus récente) ou Windows 11, 64 bits.
+- 4 Go de mémoire au minimum, 8 Go conseillés. Aucune carte graphique n'est nécessaire.
 
 ## Fichiers
 - `Malryx-Setup.exe` : installateur (recommandé).

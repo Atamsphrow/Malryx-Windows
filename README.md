@@ -65,12 +65,17 @@ Mets la clé privée dans le secret GitHub `MALRYX_PACK_KEY`. Dès que `pack_pub
 
 Chaque fichier du miroir est vérifié par SHA-256. Les bases ClamAV portent en plus la signature numérique de Cisco-Talos, que clamd vérifie au chargement.
 
+## Configuration requise
+- **Windows 10 (version 1809 ou plus récente) ou Windows 11, 64 bits.** L'installateur refuse les versions plus anciennes.
+- **Mémoire :** 4 Go au minimum, 8 Go conseillés (ClamAV utilise environ 1,2 Go ; il peut être désactivé dans les Réglages).
+- **Carte graphique :** aucune n'est nécessaire.
+
 ## Obtenir Malryx.exe
 
 ### Option A : GitHub Actions (aucune installation sur ton PC)
-1. Ce code vit sur la branche **`opus-qt-3.0.4`** du dépôt **public** `Atamsphrow/Malryx-Windows` (branche d'essai de la réécriture Qt, séparée du `main` Flutter). Le dépôt doit être public pour que l'application télécharge les signatures sans authentification :
+1. Ce code vit sur la branche **`opus-qt-3.0.5`** du dépôt **public** `Atamsphrow/Malryx-Windows` (branche d'essai de la réécriture Qt, séparée du `main` Flutter). Le dépôt doit être public pour que l'application télécharge les signatures sans authentification :
    ```bash
-   git clone --branch opus-qt-3.0.4 https://github.com/Atamsphrow/Malryx-Windows.git
+   git clone --branch opus-qt-3.0.5 https://github.com/Atamsphrow/Malryx-Windows.git
    ```
    Ne jamais pousser ce code vers `Atamsphrow/Malryx` (dépôt Linux, autre projet).
 2. **Clé de signature des packs** : `python tools/gen_pack_key.py`, committe `malryx/pack_pubkey.txt`, puis ajoute le secret `MALRYX_PACK_KEY` (voir plus bas).

@@ -19,6 +19,8 @@ SetupIconFile=..\assets\malryx.ico
 UninstallDisplayIcon={app}\Malryx.exe
 Compression=lzma2/ultra64
 SolidCompression=yes
+; minimum de Qt 6 : Windows 10 version 1809. En dessous, Malryx s'installerait sans pouvoir démarrer.
+MinVersion=10.0.17763
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
@@ -27,6 +29,9 @@ CloseApplications=yes
 
 [Languages]
 Name: "fr"; MessagesFile: "compiler:Languages\French.isl"
+
+[Messages]
+fr.WindowsVersionNotSupported=Malryx nécessite Windows 10 (version 1809 ou plus récente) ou Windows 11, en 64 bits.%n%nCe PC utilise une version de Windows plus ancienne : rien n'a été installé.
 
 [Tasks]
 Name: "desktopicon"; Description: "Créer une icône sur le Bureau"; Flags: unchecked

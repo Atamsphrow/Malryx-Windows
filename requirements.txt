@@ -1,4 +1,5 @@
-PySide6-Essentials>=6.6
+# Qt 6.12 est la dernière version compatible avec Windows 10 : ne pas dépasser
+PySide6-Essentials>=6.6,<6.13
 yara-python>=4.5
 watchdog>=4.0
 psutil>=5.9
