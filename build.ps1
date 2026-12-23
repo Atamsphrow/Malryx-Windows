@@ -25,7 +25,23 @@ $ProgressPreference = "SilentlyContinue"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 Set-Location $PSScriptRoot
 
-function Step($t) { Write-Host "`n==> $t" -ForegroundColor Cyan }
+# Sur GitHub, la cause exacte d'un échec s'affiche dans le résumé du build, sans ouvrir les journaux.
+$script:etape = "préparation"
+trap { if ($env:GITHUB_ACTIONS) { Write-Host "::error title=build.ps1::Étape « $script:etape » : $("$_" -replace '\s+', ' ')" }; break }
+
+function Step($t) { $script:etape = $t; Write-Host "`n==> $t" -ForegroundColor Cyan }
+
+# Un serveur qui refuse ou coupe une fois ne doit pas faire échouer tout le build.
+function Retry([scriptblock]$Action, [int]$Pause = 10) {
+    for ($try = 1; ; $try++) {
+        try { return (& $Action) }
+        catch {
+            if ($try -ge 4) { throw }
+            Write-Warning "Essai $try sur 4 : $_"
+            Start-Sleep ($Pause * $try)
+        }
+    }
+}
 $Version = (Get-Content "$PSScriptRoot\VERSION" -Raw).Trim()
 if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "Fichier VERSION invalide : '$Version'" }
 $v4 = ($Version.Split('.') + '0') -join ','
@@ -58,7 +74,7 @@ if ($vs -and -not $NoBootloaderRebuild) {
 Step "ADB (Android Platform-Tools)"
 $adbDir = Join-Path $vendor "adb"
 if (-not (Test-Path "$adbDir\adb.exe")) {
-    Invoke-WebRequest "https://dl.google.com/android/repository/platform-tools-latest-windows.zip" -OutFile "$tmp\pt.zip"
+    Retry { Invoke-WebRequest "https://dl.google.com/android/repository/platform-tools-latest-windows.zip" -OutFile "$tmp\pt.zip" }
     Expand-Archive "$tmp\pt.zip" -DestinationPath "$tmp\pt" -Force
     New-Item -ItemType Directory -Force -Path $adbDir | Out-Null
     Copy-Item "$tmp\pt\platform-tools\adb.exe", "$tmp\pt\platform-tools\AdbWinApi.dll", "$tmp\pt\platform-tools\AdbWinUsbApi.dll", "$tmp\pt\platform-tools\NOTICE.txt" $adbDir -ErrorAction SilentlyContinue
@@ -73,10 +89,16 @@ if ($NoClamAV) {
 } else {
     Step "Moteur ClamAV (Cisco-Talos)"
     if (-not (Test-Path "$clamDir\clamd.exe")) {
-        $rel = Invoke-RestMethod "https://api.github.com/repos/Cisco-Talos/clamav/releases/latest" -Headers @{ "User-Agent" = "Malryx-build" }
-        $asset = $rel.assets | Where-Object { $_.name -match "win\.x64\.zip$" } | Select-Object -First 1
-        if (-not $asset) { throw "Archive ClamAV Windows x64 introuvable ($($rel.tag_name))" }
-        Invoke-WebRequest $asset.browser_download_url -OutFile "$tmp\clamav.zip"
+        # L'API GitHub sans identifiant est limitée par adresse IP (partagée entre les machines de build) : si elle refuse,
+        # on prend la dernière version connue.
+        $clamUrl = $null
+        try {
+            $rel = Retry { Invoke-RestMethod "https://api.github.com/repos/Cisco-Talos/clamav/releases/latest" -Headers @{ "User-Agent" = "Malryx-build" } } -Pause 5
+            $clamUrl = $rel.assets | Where-Object { $_.name -match "win\.x64\.zip$" } | Select-Object -First 1 -ExpandProperty browser_download_url
+        } catch { Write-Warning "API GitHub indisponible : $_" }
+        if (-not $clamUrl) { $clamUrl = "https://github.com/Cisco-Talos/clamav/releases/download/clamav-1.5.5/clamav-1.5.5.win.x64.zip" }
+        Write-Host "  $clamUrl"
+        Retry { Invoke-WebRequest $clamUrl -OutFile "$tmp\clamav.zip" }
         Expand-Archive "$tmp\clamav.zip" -DestinationPath "$tmp\clamav" -Force
         $root = Get-ChildItem "$tmp\clamav" -Recurse -Filter "clamd.exe" | Select-Object -First 1
         New-Item -ItemType Directory -Force -Path $clamDir | Out-Null
