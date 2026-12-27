@@ -1,0 +1,582 @@
+=== malryx/crashlog.py
+@ 160 3 19
+        except OSError:
+            pass
+    for name, limit in (("journaux/malryx-console.log", 2), ("malryx.log", 4), ("historique.jsonl", 8)):
+        trim(data_dir() / name, limit << 20)
+
+
+def trim(path, limit):
+    """Fichier qui grossit sans fin : au-delà de `limit` octets, seule la moitié la plus récente est gardée."""
+    try:
+        if os.path.getsize(path) <= limit:
+            return
+        with open(path, "rb") as f:
+            f.seek(-limit // 2, os.SEEK_END)
+            f.readline()                        # ligne coupée
+            tail = f.read()
+        tmp = f"{path}.tmp"
+        with open(tmp, "wb") as f:
+            f.write(tail)
+        os.replace(tmp, path)
+=== malryx/diskspace.py
+@ 9 0 1
+import stat
+@ 15 0 1
+from . import winsys
+@ 22 3 2
+    one = Path(os.environ.get("OneDrive") or Path.home() / "OneDrive")
+    return winsys.unique_dirs(winsys.user_dirs(tuple(winsys.USER_DIRS)) + ([one] if one.is_dir() else []))
+@ 28 12 11
+    """(chemin, infos) de chaque fichier présent sur ce disque : ceux qui sont « en ligne uniquement » (OneDrive) n'y
+    prennent pas de place, et les lire obligerait Windows à les télécharger."""
+    for _, dirs, files in winsys.walk(roots, cancel):
+        dirs[:] = [d for d in dirs if d.name.lower() not in SKIP_DIRS and not d.name.startswith(".")]
+        for e in files:
+            try:
+                st = e.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode) and not winsys.cloud_only(st):
+                yield e.path, st
+@ 43 1 2
+def _hash(path, quick=False):
+    """quick : début et fin du fichier seulement, assez pour écarter presque tous les fichiers différents de même taille."""
+@ 46 6 42
+        if quick:
+            h.update(f.read(65536))
+            f.seek(max(f.tell(), os.fstat(f.fileno()).st_size - 65536))
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.digest()
+
+
+def _stamp(path):
+    try:
+        st = os.stat(path)
+        return st.st_size, st.st_mtime_ns
+    except OSError:
+        return None
+
+
+def _distinct(files, size):
+    """Un même fichier peut avoir deux noms (lien physique, dossier vu par deux chemins) : en supprimer un ne libérerait
+    rien, ou pire, supprimerait l'unique exemplaire. Renvoie {chemin : date} des fichiers réellement différents."""
+    seen, out = set(), {}
+    for p in files:
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        key = (st.st_dev, st.st_ino) if st.st_ino else winsys.real(p)
+        if st.st_size == size and key not in seen:
+            seen.add(key); out[p] = st.st_mtime_ns
+    return out
+
+
+def _same(files, quick, cancel=None):
+    """Regroupe par empreinte ; ne garde que les groupes d'au moins deux fichiers."""
+    out = defaultdict(list)
+    for p in files:
+        if cancel and cancel():
+            break
+        try:
+            out[_hash(p, quick)].append(p)
+        except OSError:
+            continue
+    return [g for g in out.values() if len(g) > 1]
+@ 55 3 3
+    """Groupes de fichiers identiques : taille → empreinte du début et de la fin → empreinte complète.
+    Interrompue, la recherche renvoie les groupes déjà vérifiés."""
+    by_size, n = defaultdict(list), 0
+@ 60 1 1
+            by_size[st.st_size].append(p)
+@ 65 2 2
+    candidates = sorted(((s, v) for s, v in by_size.items() if len(v) > 1), reverse=True)     # les plus gros d'abord
+    for i, (size, files) in enumerate(candidates):
+@ 71 21 6
+        dates = _distinct(files, size)
+        for near in _same(dates, True, cancel):
+            for g in _same(near, False, cancel):
+                g.sort(key=dates.get)           # le plus ancien = l'original conservé
+                groups.append({"size": size, "files": g, "keep": g[0], "waste": size * (len(g) - 1),
+                               "stamps": {p: (size, dates[p]) for p in g}})
+@ 95 0 14
+def still_duplicates(picks):
+    """picks : [(groupe, copies à supprimer)]. Dernier contrôle juste avant la suppression : une copie n'est supprimée que
+    s'il reste ailleurs un exemplaire inchangé depuis la recherche. Renvoie (à supprimer, gardées)."""
+    safe, kept = [], []
+    for g, copies in picks:
+        same = [f for f in g["files"] if _stamp(f) == g["stamps"][f]]
+        go = [c for c in copies if c in same]
+        if not set(same) - set(copies):
+            go = go[1:]
+        safe += go
+        kept += [c for c in copies if c not in go]
+    return safe, kept
+
+
+@ 97 1 3
+    if not roots:
+        system = os.path.normcase(os.environ.get("SystemDrive", "C:")) + os.sep
+        roots = [Path.home()] + [d for d in winsys.drives((winsys.REMOVABLE, winsys.FIXED)) if os.path.normcase(str(d)) != system]
+@ 107 1 1
+                        "age_days": max(0, int((now - last) / 86400))})
+@ 113 0 33
+def _bin_limit(root):
+    """Taille maximale (octets) d'un élément accepté par la Corbeille du lecteur `root` ; 0 si elle ne sert pas.
+    Les clés USB et les lecteurs réseau n'en ont pas."""
+    import ctypes
+    import winreg
+    k = ctypes.windll.kernel32
+    if k.GetDriveTypeW(root) != winsys.FIXED:
+        return 0
+    volume = ctypes.create_unicode_buffer(64)
+    if not k.GetVolumeNameForVolumeMountPointW(root, volume, 64):
+        return float("inf")
+    guid = re.search(r"\{.*\}", volume.value)
+    v = winsys.reg_values(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume"
+                          + (f"\\{guid.group(0)}" if guid else ""))
+    if v.get("NukeOnDelete", (0,))[0]:
+        return 0
+    return v["MaxCapacity"][0] * 1024 * 1024 if "MaxCapacity" in v else float("inf")
+
+
+def lost_for_good(items):
+    """items : [(chemin, taille)]. Ceux que Windows supprimerait DÉFINITIVEMENT au lieu de les mettre à la Corbeille."""
+    if not IS_WIN:
+        return []
+    limits, out = {}, []
+    for p, size in items:
+        root = os.path.splitdrive(os.path.abspath(p))[0] + "\\"
+        if root not in limits:
+            limits[root] = _bin_limit(root)
+        if size > limits[root]:
+            out.append(p)
+    return out
+
+
+@ 225 4 5
+def _dir_info(d):
+    """(taille, date du fichier le plus récent) d'un dossier, en un seul passage."""
+    total, newest = 0, 0
+    for _, _, files in winsys.walk([d]):
+        for e in files:
+@ 230 1 1
+                st = e.stat(follow_symlinks=False)
+@ 232 2 3
+                continue
+            total += st.st_size; newest = max(newest, st.st_mtime)
+    return total, newest or os.stat(d).st_mtime
+@ 245 2 3
+        location = p["location"].strip('" ').rstrip("\\/")          # certains logiciels l'écrivent entre guillemets
+        if location:
+            locations.add(os.path.normcase(location))
+@ 281 1 1
+                size, mtime = _dir_info(d)
+@ 286 1 0
+=== malryx/elevate.py
+@ 69 1 1
+    raw = json.dumps({"op": op, **data}).encode("ascii")       # Windows accepte des noms de fichiers impossibles à écrire en UTF-8
+@ 188 0 6
+    elif op == "tweaks":
+        from . import privacy
+        privacy.put_tweaks(job["values"])
+    elif op == "web":
+        from . import webprotect
+        webprotect.write_hosts(job["domains"])
+=== malryx/engine.py
+@ 1 0 2
+import contextlib
+import functools
+@ 2 0 1
+import io
+@ 6 0 1
+import stat
+@ 8 1 1
+import urllib.error
+@ 10 0 1
+from collections import Counter
+@ 13 0 1
+from . import known, winsys
+@ 14 1 1
+from .paths import VERSION, data_dir, resource
+@ 22 0 2
+BIG = 32 * 1024 * 1024          # au-delà, un seul fichier à la fois en mémoire
+MAX_INNER = 400 * 1024 * 1024   # contenu décompressé contrôlé dans un APK / JAR
+@ 23 0 3
+# modules et bibliothèques : l'en-tête d'un exécutable Windows y est normal, ce n'est pas un déguisement
+MODULE_EXT = {".ocx", ".drv", ".ax", ".mui", ".mun", ".efi", ".node", ".pyd", ".tlb", ".acm", ".tsp", ".xll", ".vst3",
+              ".rll", ".winmd", ".ime"}
+@ 24 0 1
+PROGRAM_EXT = EXEC_EXT | MODULE_EXT | SCRIPT_EXT
+@ 38 0 12
+@functools.cache
+def _personal_roots():
+    return tuple({p.rstrip(os.sep).lower() + os.sep for d in winsys.user_dirs() for p in (os.path.normcase(str(d)), winsys.real(d))})
+
+
+def is_personal(path):
+    """Dans le Bureau, Documents, Téléchargements ou Images, où qu'ils se trouvent (OneDrive, autre disque…) : tous les
+    fichiers y sont analysés, et pas seulement les programmes. Pour un dossier, `path` se termine par un séparateur."""
+    p = str(path).lower()
+    return any(d in p for d in PERSONAL_DIRS) or p.startswith(_personal_roots())
+
+
+@ 44 2 3
+    """Fichier susceptible de contenir du code exécutable (filtre des analyses rapides et du temps réel).
+    path : chemin, ou élément de os.scandir (sa taille est alors déjà connue : un fichier vide n'est pas ouvert)."""
+    ext = os.path.splitext(os.fspath(path))[1].lower()
+@ 48 8 14
+    if ext not in ("", ".tmp", ".dat", ".bin", ".bak"):
+        return False
+    if not check_header:
+        return True
+    try:
+        if isinstance(path, os.DirEntry):
+            st = path.stat()
+            if st.st_size < 4 or not stat.S_ISREG(st.st_mode) or winsys.cloud_only(st):
+                return False
+        with open(path, "rb") as f:
+            h = f.read(4)
+        return h[:2] == b"MZ" or h == b"\x7fELF"
+    except OSError:
+        return False
+@ 61 11 5
+def registry_result(f):
+    """Détournement du registre, présenté comme un résultat d'analyse."""
+    bad = f.get("severity") == "élevé" or f["value"] in ("Shell", "Userinit")
+    return {"path": winsys.registry_path(f), "verdict": MALWARE if bad else SUSPECT, "threat": "Détournement du registre", "sha256": None,
+            "score": 60, "reasons": [f["reason"]], "registry": f, "time": datetime.now().isoformat()}
+@ 84 0 17
+# Scripts : (textes dont un au moins doit être présent, motif, explication, points). Chercher un texte est bien plus rapide qu'un
+# motif. Les distances sont limitées : « certutil » répété 50 000 fois dans un fichier piégé bloquait Malryx vingt secondes.
+SCRIPT_RULES = [(hints, re.compile(pat), label, pts) for hints, pat, label, pts in (
+    (("-e",), r"-e(nc|ncodedcommand)?\s+[a-z0-9+/=]{60}", "commande PowerShell encodée", 30),
+    (("downloadstring", "downloadfile", "invoke-webrequest", "iwr", "bitsadmin", "-urlcache"),
+     r"downloadstring|downloadfile|invoke-webrequest|\biwr\s|bitsadmin\s+/transfer|certutil.{1,500}?-urlcache", "téléchargement de code", 20),
+    (("invoke-expression", "iex"), r"invoke-expression|\biex\b", "exécution dynamique (IEX)", 15),
+    (("hid",), r"-w(indowstyle)?\s+hid", "fenêtre cachée", 15),
+    (("vssadmin", "wbadmin", "recoveryenabled"), r"vssadmin\s+delete\s+shadows|wbadmin\s+delete|bcdedit.{1,500}?recoveryenabled\s+no",
+     "suppression des sauvegardes (ransomware)", 40),
+    (("set-mppreference", "add-mppreference"), r"set-mppreference.{1,500}?-disable|add-mppreference.{1,500}?-exclusion",
+     "désactivation de Windows Defender", 40),
+    (("wscript.shell", "shell.application"), r"wscript\.shell|shell\.application", "accès au shell Windows", 10),
+    (("schtasks", "\\run"), r"schtasks\s+/create|reg\s+add\s++.{0,500}?\\run\b", "création de persistance", 20),
+)]
+
+
+@ 85 5 0
+@ 91 1 12
+    return -sum(c / n * math.log2(c / n) for c in Counter(data).values()) if n else 0.0
+
+
+def _sample(data, total=65536, block=64):
+    """Petits blocs pris partout dans le fichier : l'entropie reste juste (à 0,01 près pour un fichier dense), en moitié moins de temps."""
+    step = len(data) // total * block
+    return b"".join([data[i:i + block] for i in range(0, len(data), step)]) if step > block else data
+
+
+def _as_text(head):
+    """Texte d'un script, y compris en UTF-16 (Bloc-notes, PowerShell ISE) : sans cela aucune règle ne le reconnaissait."""
+    return head.decode("utf-16" if head[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8", "ignore")
+@ 110 0 8
+        self._big = threading.Lock()
+        self._load_lock, self._compile_lock = threading.Lock(), threading.Lock()
+        self._loaded = None
+        self.rules_ready = threading.Event()        # toutes les règles YARA sont en service (et pas seulement les intégrées)
+        self.programs = None                        # programmes déjà vérifiés (voir known.py)
+        self.bad_hashes, self.hashdb = {}, HashDB()
+        self.rules, self.rule_count = None, 0
+        self.bad_rules = []                         # fichiers de règles écartés car invalides
+@ 113 1 34
+    def _signature_files(self):
+        out = []
+        for f in (resource("hashes.txt"), user_hashes_file(), _sig_file("malryx-hashes.bin"), *self._yara_sources().values()):
+            try:
+                st = os.stat(f)
+                out.append((str(f), st.st_size, st.st_mtime_ns))
+            except OSError:
+                continue
+        return out
+
+    def reload(self):
+        """Relit les signatures si elles ont changé, et oublie alors les verdicts déjà rendus.
+        Les anciennes restent en service jusqu'à ce que les nouvelles soient prêtes : jamais de moment sans protection."""
+        with self._load_lock:
+            files = self._signature_files()
+            if files == self._loaded:
+                return
+            bad = {}
+            for f in (resource("hashes.txt"), user_hashes_file()):
+                bad.update(self._read_hashes(f))
+            db, p = HashDB(), Path(_sig_file("malryx-hashes.bin"))
+            try:
+                if p.exists():
+                    db.open(p)
+            except (ValueError, OSError) as e:
+                self.log(f"[Signatures] base de hashes ignorée : {e}")
+            self.bad_hashes, self.hashdb = bad, db
+            self._loaded = files
+            self._load_yara()
+            self.forget()
+
+    def forget(self):
+        """Oublie les verdicts en mémoire (signatures, sensibilité ou moteurs modifiés). Les programmes vérifiés avec
+        exactement les mêmes moteurs restent connus."""
+@ 115 5 0
+@ 121 4 4
+            self.save_known()
+            self.programs = known.KnownFiles(self.fingerprint(), known.PROGRAMS) if self.settings["remember_clean"] else None
+        except (OSError, ValueError):
+            self.programs = None
+@ 126 1 26
+    def save_known(self):
+        p = self.programs
+        if p and p.changed and p.fp.hex() == self.fingerprint():        # sinon : signatures changées depuis, rien n'est retenu
+            p.save(complete=False)
+
+    def clam_expected(self):
+        """ClamAV doit-il donner son avis ? (« indisponible » : absent de ce PC)"""
+        return bool(self.clamav and self.settings["clamav"] and self.clamav.state != "indisponible")
+
+    def fingerprint(self):
+        """Change dès que le verdict d'un fichier pourrait changer : version, signatures, règles, bases ClamAV, réglages.
+        ClamAV compte même s'il charge encore : ce qui a été vérifié hier avec les mêmes bases reste vérifié."""
+        s = self.settings
+        what = [VERSION, self._signature_files(), self.clamav.db_key() if self.clam_expected() else None, s["sensitivity"],
+                bool(s["use_vt"] and s["vt_key"])]
+        return hashlib.sha256(json.dumps(what).encode()).hexdigest()
+
+    def surely_clean(self, res):
+        """Vrai si TOUS les moteurs actifs ont vraiment analysé ce fichier et l'ont déclaré sain : il peut être retenu."""
+        return res["verdict"] == OK and not res.get("partial") and bool(res.get("clam") or not self.clam_expected()) \
+            and self.rules_ready.is_set()
+
+    @staticmethod
+    def _read_hashes(f):
+        """SHA-256 → nom, depuis un fichier texte ou CSV."""
+        out = {}
+@ 128 1 1
+            return out
+@ 137 1 1
+                    out[p.lower()] = name
+@ 139 0 1
+        return out
+@ 146 1 1
+                    files[f"{ns}_{p.relative_to(d).as_posix()}"] = str(p)       # deux dossiers peuvent contenir le même nom
+@ 149 1 19
+    @staticmethod
+    def _include(name, _file, _ns):
+        """Règle personnelle qui en inclut une autre (include "x.yar")."""
+        for d in (user_rules_dir(), resource("rules")):
+            if (Path(d) / name).is_file():
+                return (Path(d) / name).read_text(encoding="utf-8", errors="replace")
+        return None
+
+    def _compile(self, files):
+        """Les règles sont lues par Python et non par libyara, qui n'ouvre pas les chemins accentués sous Windows
+        (C:\\Users\\Hélène\\…) : toutes les règles étaient alors écartées."""
+        return yara.compile(sources={k: Path(v).read_text(encoding="utf-8", errors="replace") for k, v in files.items()},
+                            include_callback=self._include)
+
+    def _use_rules(self, rules, full):
+        self.rules, self.rule_count = rules, sum(1 for _ in rules) if rules else 0
+        self.rules_ready.set() if full else self.rules_ready.clear()
+
+    def _load_yara(self):
+@ 152 3 1
+        files = self._yara_sources() if yara else {}
+@ 156 1 2
+            self._use_rules(None, True)
+            return
+@ 160 6 7
+        try:
+            if cache.exists() and cache_key.read_text() == key:
+                with open(cache, "rb") as f:
+                    self._use_rules(yara.load(file=f), True)
+                return
+        except (yara.Error, OSError):
+            pass
+@ 167 4 9
+        if self.rules is None and own:  # premier chargement : au moins les règles intégrées, tout de suite
+            try:
+                self._use_rules(self._compile(own), len(own) == len(files))
+                if len(own) == len(files):
+                    return
+            except (yara.Error, OSError):
+                pass
+        self.rules_ready.clear()
+        wanted = self._loaded
+@ 174 2 2
+                rules, self.bad_rules = self._compile(files), []
+            except yara.Error:
+@ 177 1 1
+                good, self.bad_rules = {}, []
+@ 180 2 3
+                        self._compile({k: v}); good[k] = v
+                    except yara.Error as e:
+                        self.bad_rules.append(f"{Path(v).name} : {e}")
+@ 183 13 22
+                rules = self._compile(good) if good else self.rules
+            if rules:
+                try:
+                    tmp = Path(str(cache) + ".tmp")
+                    with open(tmp, "wb") as f:
+                        rules.save(file=f)
+                    os.replace(tmp, cache); cache_key.write_text(key)
+                except (yara.Error, OSError):
+                    pass
+            if self._loaded is wanted:      # sinon une mise à jour plus récente a déjà pris le relais
+                self._use_rules(rules, True)
+                self.forget()
+                self.log(f"[YARA] {self.rule_count} règles chargées")
+
+        def run():
+            with self._compile_lock:
+                try:
+                    full()
+                except Exception as e:      # mémoire insuffisante, fichier supprimé entre-temps… : les règles en service restent
+                    self.log(f"[YARA] chargement incomplet : {type(e).__name__}: {e}")
+                    self.rules_ready.set()
+        threading.Thread(target=run, daemon=True, name="yara-compile").start()
+@ 198 14 8
+        """Importe les SHA-256 d'un fichier texte ou CSV. Renvoie le nombre de nouvelles signatures."""
+        new = {h: n for h, n in self._read_hashes(path).items() if h not in self.bad_hashes}
+        if new:
+            with open(user_hashes_file(), "a", encoding="utf-8") as out:
+                out.write("\n" + "".join(f"{h} {n}\n" for h, n in new.items()))
+            self.bad_hashes = {**self.bad_hashes, **new}
+            self.forget()
+        return len(new)
+@ 223 2 1
+        return self.settings.is_excluded(path)
+@ 227 0 3
+    def forget_vt(self):
+        self._vt_cache = {}
+
+@ 264 1 1
+        if re.search(r"\s{5,}\.(exe|scr|bat|cmd|com)$", name) or "\u202e" in name:
+@ 268 1 3
+        if is_pe and ext == ".tmp":         # les installateurs s'extraient ainsi dans le dossier temporaire
+            score += 20; reasons.append("exécutable Windows temporaire (en-tête MZ)")
+        elif is_pe and ext not in EXEC_EXT | MODULE_EXT:
+@ 275 1 1
+            e = entropy(_sample(head[:1024 * 1024]))
+@ 283 12 3
+            text = _as_text(head[:512 * 1024]).lower()
+            for hints, pat, label, pts in SCRIPT_RULES:
+                if any(h in text for h in hints) and pat.search(text):
+@ 298 2 3
+    def _yara(self, res, malicious, data, origin=""):
+        rules = self.rules
+        if not rules:
+@ 302 1 1
+            matches = rules.match(data=data, timeout=30)
+@ 304 0 1
+            res["partial"] = True           # délai dépassé : le fichier n'est pas déclaré sain pour autant
+@ 307 2 5
+            try:
+                sc = int(m.meta["score"] or 0)      # règles YARA Forge : score de 0 à 100
+            except (KeyError, ValueError, TypeError):
+                sc = None
+            if sc is not None:
+@ 318 0 20
+    def _inner_code(self, res, malicious, data):
+        """APK / JAR : le code compressé (.dex, .so) est contrôlé lui aussi. Un élément abîmé, volontairement ou non,
+        n'empêche pas de voir les suivants."""
+        try:
+            z = zipfile.ZipFile(io.BytesIO(data))
+        except Exception:
+            return
+        left = MAX_INNER
+        for info in z.infolist():
+            if not info.filename.endswith((".dex", ".so")) or info.file_size >= 60 * 1024 * 1024:
+                continue
+            left -= info.file_size
+            if left < 0:
+                break
+            try:
+                inner = z.read(info)
+            except Exception:               # zlib.error, EOFError, chiffrement, format inconnu…
+                continue
+            self._yara(res, malicious, inner, origin=f" ({info.filename})")
+
+@ 319 4 5
+    def scan_file(self, path, extra_score=0, extra_reasons=None, force_vt=False, fresh=False):
+        """Analyse un fichier. Les verdicts sont mis en cache (chemin, taille, date) : un fichier déjà analysé
+        (par exemple au téléchargement) est jugé instantanément lorsqu'il est exécuté. fresh=True : toujours relire."""
+        # après une mise à jour, self._cache et self.programs sont d'autres objets : un verdict déjà périmé n'y entre pas
+        key, cache, programs = None, self._cache, self.programs
+@ 325 6 3
+                stamp = winsys.stamp(path)
+                key = (os.path.normcase(str(path)), *stamp)
+            except (OSError, ValueError):
+@ 332 0 6
+            cached = cache.get(key) if key and not fresh else None
+            if cached is not None:
+                return dict(cached, reasons=list(cached["reasons"]))
+            if key and not fresh and programs and programs.has(path, stamp):
+                return {"path": str(path), "sha256": None, "verdict": OK, "score": 0, "threat": None, "reasons": [], "known": True,
+                        "size": stamp[0], "time": datetime.now().isoformat(timespec="seconds")}
+@ 333 5 9
+        if key and res["verdict"] != ERROR and not res.get("partial"):
+            program = os.path.splitext(key[0])[1] in PROGRAM_EXT
+            if program or res["verdict"] != OK or not fresh:        # une analyse complète ne remplit pas la mémoire de photos
+                with self._cache_lock:
+                    if len(cache) >= 10_000:
+                        cache.clear()
+                    cache[key] = dict(res, reasons=list(res["reasons"]))
+            if program and programs and not fresh and self.surely_clean(res):
+                programs.add(path, stamp)
+@ 345 2 6
+            st = path.stat()
+            size = res["size"] = st.st_size
+            if winsys.cloud_only(st):
+                res["reasons"].append("non analysé : fichier en ligne uniquement (il le sera dès son téléchargement sur ce PC)")
+                res["partial"] = True
+                return res
+@ 350 1 1
+            if size == 0 or not stat.S_ISREG(st.st_mode):
+@ 352 6 7
+            with self._big if size > BIG else contextlib.nullcontext():
+                with open(path, "rb", buffering=0) as f:
+                    data = f.read()         # surtout pas read(MAX_SIZE) : Windows préparait 200 Mo de mémoire pour chaque petit fichier
+                malicious = self._analyse(res, path, data)
+                del data
+        except (OSError, ValueError, MemoryError) as e:
+            res["verdict"] = ERROR; res["reasons"].append(str(e) or type(e).__name__)
+@ 360 26 2
+        if (force_vt or self.settings["use_vt"]) and self.settings["vt_key"] and not malicious and res["score"] > 0:
+            vt = self.vt_lookup(res["sha256"])      # None : hors ligne, ou pas de réponse
+@ 391 0 2
+            else:
+                res["partial"] = True               # la question sera reposée
+@ 400 0 23
+
+    def _analyse(self, res, path, data):
+        """Présente le même contenu, lu une seule fois, à chaque moteur. Complète `res` ; renvoie les détections certaines."""
+        malicious = []
+        sha = res["sha256"] = hashlib.sha256(data).hexdigest()
+        if sha in self.bad_hashes:
+            malicious.append(f"Signature : {self.bad_hashes[sha]}")
+        elif self.hashdb.has_sha256(sha) or self.hashdb.n_md5 and self.hashdb.has_md5(hashlib.md5(data, usedforsecurity=False).hexdigest()):
+            malicious.append("Signature : malware connu (base Malryx)")
+        self._yara(res, malicious, data)
+        if data[:2] == b"PK" and path.suffix.lower() in (".apk", ".jar", ".xapk", ".aab"):
+            self._inner_code(res, malicious, data)
+        if self.clamav and self.settings["clamav"]:
+            name, answered = self.clamav.check(data)
+            res["clam"] = answered
+            if name:
+                malicious.append(f"ClamAV : {name}")
+            elif not answered and self.clamav.ready:
+                res["partial"] = True
+        s, r = self._heuristics(path, data[:2 * 1024 * 1024])
+        res["score"] += s
+        res["reasons"] += r
+        return malicious
+=== malryx/execguard.py
+@ 15 0 1
+import subprocess
+@ 22 1 0

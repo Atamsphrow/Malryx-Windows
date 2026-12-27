@@ -1,0 +1,500 @@
+=== .gitignore
+@ 7 0 1
+.pytest_cache/
+=== README.md
+@ 10 2 2
+| **Analyse rapide** | 6 étapes : mise à jour → mémoire (processus) → démarrage (registre Run, dossiers Startup, tâches planifiées) → registre (Winlogon, IFEO, AppInit_DLLs) → fichiers → heuristique. **Les fichiers déjà vérifiés et inchangés ne sont pas relus** (réglable) ; tout est relu après chaque mise à jour des signatures |
+| **Analyse complète / personnalisée** | Tous les disques, ou des dossiers, fichiers et clés USB choisis ; chaque fichier est relu. Glisser-déposer et clic droit « Analyser avec Malryx » dans l'Explorateur |
+@ 16 1 1
+| **Protection Web** | Bloque des milliers de domaines malveillants (URLhaus) via le fichier hosts ; sites à bloquer ou à débloquer au choix |
+@ 23 1 1
+| **Confidentialité** | **Traces de navigation** (Chrome, Edge, Brave, Vivaldi, Opera, Firefox ; favoris et mots de passe jamais touchés), **télémétrie et publicités Windows** (11 réglages réversibles), **webcam et micro** (applications ayant accédé, alerte en direct), **destructeur de fichiers** (écrasement aléatoire, avertissement SSD) |
+@ 25 1 1
+| **Outils** | Audit de sécurité (Defender, pare-feu, UAC, SMBv1, RDP, mises à jour, BitLocker, hosts…), gestionnaire de processus, journal |
+@ 75 1 1
+1. Ce code vit sur la branche **`opus-qt-3.0.6`** du dépôt **public** `Atamsphrow/Malryx-Windows` (branche d'essai de la réécriture Qt, séparée du `main` Flutter). Le dépôt doit être public pour que l'application télécharge les signatures sans authentification :
+@ 77 1 1
+   git clone --branch opus-qt-3.0.6 https://github.com/Atamsphrow/Malryx-Windows.git
+@ 106 0 7
+### Tests automatiques
+```bash
+pip install pytest
+python -m pytest tests
+```
+Plus de 200 tests, dont la plupart reproduisent un vrai défaut corrigé. Ils travaillent dans un dossier temporaire : ni tes données, ni tes réglages ne sont touchés. Le build GitHub les lance toujours, sur un vrai Windows, avant de compiler ; sur ton PC, ajoute `-Tests` à `build.ps1` (ils écrivent le fichier de test EICAR, que l'antivirus en place peut effacer).
+
+@ 125 1 1
+- Malryx n'a pas besoin d'être lancé en administrateur : Windows demande l'autorisation quand une action en a besoin. En administrateur (Réglages → Relancer en administrateur), l'analyse de la mémoire et des dossiers système va plus loin.
+@ 132 3 3
+Malryx fonctionne en utilisateur standard. Quand Windows refuse une action (fichiers de Program Files, de Windows ou d'un autre
+compte, registre, protection Web, certains réglages de confidentialité), Malryx fait afficher la demande d'autorisation de Windows,
+**une seule fois par lot**, et seule cette action s'exécute en administrateur (`malryx/elevate.py`). Si vous refusez, rien n'est supprimé et la raison est affichée. Les dossiers
+@ 190 0 2
+  known.py                   mémoire des fichiers déjà vérifiés (analyse rapide, lancement des programmes)
+  treat.py / elevate.py      traitement des menaces / action unique en administrateur (une question de Windows par lot)
+@ 200 0 1
+  appupdate.py               signale la publication d'une nouvelle version (rien n'est téléchargé)
+@ 201 0 1
+  crashlog.py / selftest.py  rapports d'erreur / autotest et diagnostic
+@ 207 0 1
+tests/                       tests automatiques (pytest), lancés par le build GitHub avant la compilation
+@ 220 1 1
+- Destructeur : l'action est irréversible ; une confirmation est demandée, et les dossiers essentiels (disque entier, Windows, dossier personnel) sont refusés.
+=== RELEASE_NOTES.md
+@ 0 1 15
+# Malryx 3.0.6
+
+Tout le code a été relu et corrigé. Plus de 200 tests automatiques sont maintenant lancés sur un vrai Windows avant chaque compilation : si un seul échoue, rien n'est publié.
+
+## Nouveautés
+- **Analyse rapide** : le bouton porte maintenant ce nom partout (tableau de bord, page Analyse, zone de notification). Les fichiers déjà vérifiés et inchangés ne sont plus relus. Tout est relu après chaque mise à jour des signatures, et l'analyse complète relit toujours tout. Réglable dans Réglages → Moteurs de détection.
+- **Menaces en attente** : une menace trouvée mais pas encore traitée reste signalée, même après un redémarrage. Le tableau de bord signale aussi les éléments suspects à vérifier.
+- **Pause de la protection** : 15 minutes, 1 heure, jusqu'au prochain démarrage ou sans limite.
+- **Nouvelle version** : Malryx prévient quand une nouvelle version est publiée. Rien n'est téléchargé sans vous.
+- **Protection Web** : un site bloqué par erreur peut être débloqué. Windows pose une seule question, sans relancer Malryx en administrateur.
+- **Quarantaine** : si le dossier d'origine n'existe plus, vous choisissez où remettre le fichier.
+- **Doublons, gros fichiers, restes** : une recherche peut être arrêtée.
+- **Destructeur** : glissez-déposez les fichiers depuis l'Explorateur.
+- **Exceptions** du mode veille et des alertes webcam/micro : elles peuvent être retirées.
+- **Petits écrans** : la fenêtre s'adapte à l'écran et les pages défilent. Plus de bouton hors de l'écran ni de texte coupé.
+@ 3 2 36
+
+**Protection**
+- Une commande ou un script piégé (le même mot répété des milliers de fois) figeait Malryx, protection comprise, jusqu'à deux minutes.
+- Un virus pouvait passer inaperçu quand des milliers de fichiers arrivaient d'un coup, quand un fichier était rempli juste après sa création, ou quand son contenu était remplacé sans changer sa taille ni sa date.
+- Les règles YARA pouvaient être ignorées quand le nom d'utilisateur Windows contient un accent, et les scripts enregistrés en UTF-16 étaient mal lus.
+- N'importe quel dossier nommé « Malryx » échappait à la surveillance.
+- Anti-ransomware : moins de fausses alertes (photos, archives, téléchargements, renommages). Les ransomwares qui ne chiffrent que le début des fichiers sont détectés, et un programme innocent suspendu par erreur est relancé.
+- Mode veille : les applications endormies pouvaient rester figées ; celle que vous utilisez (et les onglets du navigateur) n'est plus jamais endormie.
+
+**Analyses**
+- L'écran restait bloqué sur « Analyse en cours… » si un seul fichier faisait échouer le moteur.
+- « Analyser mon PC » affichait « Aucun problème » quand on l'arrêtait avant la fin.
+- Plusieurs fichiers choisis dans l'Explorateur : une seule analyse pour tous, et plus aucune demande perdue. Le clic droit fonctionne aussi sur un disque entier.
+- L'analyse planifiée ne passe plus devant vos fenêtres, et changer son heure ne la lance plus aussitôt.
+- Le résultat d'une mise en quarantaine était perdu si une analyse planifiée démarrait au même moment.
+
+**Quarantaine et nettoyage**
+- Deux copies d'un même virus : la restauration n'en remettait qu'une.
+- Une clé de quarantaine devenue illisible (mot de passe Windows réinitialisé) empêchait d'isoler tout nouveau virus.
+- Doublons : un même fichier vu par deux chemins passait pour son propre doublon. Juste avant la suppression, Malryx vérifie maintenant qu'il en reste un exemplaire.
+- Destructeur : un lien vers un autre dossier entraînait la destruction de ce dossier.
+- « Tout corriger » ne vide plus ni la Corbeille ni l'ancien Windows.
+
+**Téléphones Android**
+- L'analyse du stockage ne trouvait jamais rien.
+- Quand le câble était débranché pendant l'analyse, les applications restantes étaient déclarées saines sans avoir été lues.
+
+**Mises à jour**
+- Un gros fichier de signatures remis à plus tard (connexion limitée) n'était plus jamais téléchargé.
+- Un pack de signatures exporté pouvait être refusé par l'autre PC.
+- Logiciels : la mise à jour échouait toujours pour ceux dont le nom est très long.
+
+## Performances
+- Analyse environ 60 % plus rapide sans ClamAV (mesuré sur 4 cœurs) ; avec ClamAV, un fichier est analysé par cœur et les autres programmes gardent la priorité.
+- Au repos, presque deux fois moins de processeur, fenêtre ouverte ou réduite.
+- Chaque fichier lu, même minuscule, réservait 200 Mo de mémoire : ce n'est plus le cas.
+@ 11 1 1
+- `Malryx-Setup.exe` : installateur (recommandé). Il remplace la version installée et conserve vos réglages, votre quarantaine et votre historique.
+=== VERSION
+@ 0 1 1
+3.0.6
+=== assets/bas.svg !
+@ 0 0 1
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#8a93a6" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 9l7 7 7-7"/></svg>
+=== assets/haut.svg !
+@ 0 0 1
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#8a93a6" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 15l7-7 7 7"/></svg>
+=== build.ps1
+@ 17 0 1
+      powershell -ExecutionPolicy Bypass -File build.ps1 -Tests           # lance aussi les tests (toujours faits sur GitHub)
+@ 20 1 1
+param([switch]$NoClamDB, [switch]$NoClamAV, [switch]$NoInstaller, [switch]$SelfSign, [switch]$NoBootloaderRebuild, [switch]$Tests,
+@ 59 0 18
+
+# Les tests de non-régression, avant de compiler. Sur un PC, seulement avec -Tests : ils écrivent le fichier de test EICAR,
+# que l'antivirus en place effacerait.
+if ($Tests -or $env:GITHUB_ACTIONS) {
+    Step "Tests"
+    python -m pip install "pytest>=9" --quiet
+    $env:PYTHONIOENCODING = "utf-8"
+    python -m pytest tests -q -rf --tb=short -p no:cacheprovider -o faulthandler_timeout=180 -o faulthandler_exit_on_timeout=true |
+        Tee-Object -Variable result
+    $code = $LASTEXITCODE
+    Remove-Item Env:PYTHONIOENCODING
+    if ($code -ne 0) {
+        $failed = @($result | Where-Object { $_ -match '^(FAILED|ERROR) ' })
+        if ($env:GITHUB_ACTIONS) { $failed | Select-Object -First 8 | ForEach-Object { Write-Host "::error title=Test en échec::$_" } }
+        throw "$($failed.Count) test(s) en échec (code $code)"
+    }
+}
+
+=== installer/Malryx.iss
+@ 57 0 1
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\Malryx"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\Malryx.exe"; Tasks: contextmenu
+@ 58 0 3
+Root: HKCU; Subkey: "Software\Classes\Drive\shell\Malryx"; ValueType: string; ValueName: "MUIVerb"; ValueData: "Analyser avec Malryx"; Tasks: contextmenu; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Drive\shell\Malryx"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\Malryx.exe"; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Drive\shell\Malryx\command"; ValueType: string; ValueData: """{app}\Malryx.exe"" --scan ""%1"""; Tasks: contextmenu
+=== main.py
+@ 16 0 6
+def scan_paths(paths):
+    """Chemins de --scan, complets. Clic droit sur un lecteur : Windows envoie « "C:\\" », dont la dernière barre protège le
+    guillemet ; Malryx reçoit donc « C:" »."""
+    return [os.path.abspath(p[:-1] + "\\" if p.endswith('"') else p) for p in paths] if paths else paths
+
+
+@ 40 0 1
+    args.scan = scan_paths(args.scan)
+=== malryx/android.py
+@ 2 0 1
+import shlex
+@ 4 1 1
+from pathlib import Path, PurePosixPath
+@ 26 2 11
+TRUSTED_INSTALLERS = {          # magasins officiels : Google, Samsung, Huawei, Xiaomi, Oppo, Vivo, Amazon, F-Droid
+    "com.android.vending", "com.sec.android.app.samsungapps", "com.huawei.appmarket", "com.xiaomi.market", "com.xiaomi.mipicks",
+    "com.heytap.market", "com.oppo.market", "com.vivo.appstore", "com.bbk.appstore", "com.amazon.venezia", "org.fdroid.fdroid",
+    "com.sec.android.easyMover"}
+STORAGE = ("/sdcard/Download", "/sdcard/Documents", "/sdcard/Android/media")
+STORAGE_TYPES = ("apk", "exe", "dex", "sh", "jar", "zip")
+
+
+class Unplugged(RuntimeError):
+    def __init__(self):
+        super().__init__("le téléphone ne répond plus : vérifiez le câble, déverrouillez-le puis recommencez")
+@ 42 0 5
+    def shell(self, *args, serial, timeout=60):
+        """adb recolle les arguments en une seule ligne pour le téléphone : sans guillemets, une parenthèse ou une espace
+        faisait échouer la commande sans le dire (l'analyse du stockage ne trouvait jamais rien)."""
+        return self.run("shell", shlex.join(args), serial=serial, timeout=timeout)
+
+@ 43 1 0
+@ 45 1 1
+        for line in self.run("devices", "-l").splitlines()[1:]:
+@ 47 1 1
+            if len(parts) >= 2 and parts[1] in ("device", "unauthorized", "offline"):
+@ 49 5 1
+                devs.append({"serial": parts[0], "model": model, "state": parts[1]})
+@ 56 0 6
+    def connected(self, serial):
+        try:
+            return any(d["serial"] == serial and d["state"] == "device" for d in self.devices())
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+@ 59 1 1
+        out = self.shell("getprop", serial=serial, timeout=20)
+@ 64 4 2
+        info["root"] = bool(self.shell("which", "su", serial=serial, timeout=10).strip())
+        info["sources_inconnues"] = self.shell("settings", "get", "secure", "install_non_market_apps", serial=serial, timeout=10).strip() == "1"
+@ 77 2 1
+        out = self.shell("pm", "list", "packages", "-f", "-i", *([] if include_system else ["-3"]), serial=serial)
+@ 94 1 1
+        out = self.shell("dumpsys", "package", pkg, serial=serial)
+@ 98 2 3
+        """Applications qui peuvent lire l'écran et cliquer à la place de l'utilisateur (« app/service:app/service »)."""
+        out = self.shell("settings", "get", "secure", "enabled_accessibility_services", serial=serial)
+        return {s.split("/")[0].strip() for s in out.split(":") if "/" in s}
+@ 106 1 3
+        """Renvoie (réussie, réponse du téléphone)."""
+        out = self.shell("pm", "uninstall", "--user", "0", pkg, serial=serial).strip()
+        return out.endswith("Success"), out or "pas de réponse"
+@ 109 1 6
+def _local(workdir, name):
+    """Nom utilisable sous Windows, qui garde l'extension (et les doubles extensions trompeuses)."""
+    return Path(workdir) / re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name)[-120:].rstrip(". ")
+
+
+def scan_app(adb, engine, serial, pkg, workdir, acc_services=()):
+@ 123 1 1
+    local = _local(workdir, f"{pkg['name']}.apk")
+@ 131 0 2
+    elif not adb.connected(serial):
+        raise Unplugged()           # sinon toutes les applications suivantes seraient déclarées saines sans avoir été lues
+@ 139 2 8
+def scan_device(adb, engine, serial, include_system=False, storage=False, on_result=lambda r: None, cancel=lambda: False,
+                progress=lambda i, n, name: None):
+    """Applications, puis stockage. Une application qui ne répond pas n'arrête plus toute l'analyse.
+    Renvoie (résultats, éléments non analysés)."""
+    results, failed = [], []
+
+    def keep(r):
+        results.append(r); on_result(r)
+@ 142 1 1
+    with tempfile.TemporaryDirectory(prefix="malryx_", ignore_cleanup_errors=True) as tmp:
+@ 144 0 2
+        if not pkgs and not adb.connected(serial):
+            raise Unplugged()
+@ 145 1 1
+            if cancel():
+@ 147 19 21
+            progress(i, len(pkgs), pkg["name"])
+            try:
+                keep(scan_app(adb, engine, serial, pkg, tmp, acc))
+            except (OSError, subprocess.SubprocessError):       # délai dépassé, fichier illisible…
+                if not adb.connected(serial):
+                    raise Unplugged()
+                failed.append(pkg["name"])
+        if storage and not cancel():
+            progress(len(pkgs), len(pkgs), "Analyse du stockage (Download, Documents)…")
+            failed += scan_storage(adb, engine, serial, tmp, keep, cancel)
+    return results, failed
+
+
+def scan_storage(adb, engine, serial, tmp, on_result=lambda r: None, cancel=lambda: False):
+    """Récupère les fichiers à risque du stockage partagé (APK, scripts, exécutables) et les analyse.
+    Renvoie les chemins qui n'ont pas pu être lus."""
+    names = [x for ext in STORAGE_TYPES for x in ("-o", "-iname", f"*.{ext}")][1:]
+    out = adb.shell("find", *STORAGE, "-type", "f", "(", *names, ")", serial=serial, timeout=120)
+    failed = []
+    for i, remote in enumerate(ln.strip("\r") for ln in out.split("\n") if ln.startswith("/")):
+        if cancel():
+@ 167 2 4
+        local = _local(tmp, f"f{i}_{PurePosixPath(remote).name}")
+        try:
+            if not adb.pull(serial, remote, local):
+                raise OSError(remote)
+@ 170 1 1
+            r["path"], r["device"] = remote, serial
+@ 172 4 6
+            on_result(r)
+        except (OSError, subprocess.SubprocessError):
+            if not adb.connected(serial):
+                raise Unplugged()
+            failed.append(remote)
+    return failed
+=== malryx/appupdate.py
+@ 0 0 43
+"""Nouvelle version de Malryx : cherchée une fois par jour, seulement si une connexion est autorisée.
+
+Rien n'est téléchargé ni installé tout seul : un bouton ouvre la page officielle de téléchargement.
+"""
+import re
+from datetime import datetime, timedelta
+
+from . import netfetch
+from .paths import VERSION
+from .settings import when
+
+REPO = "Atamsphrow/Malryx-Windows"
+
+
+def number(text):
+    """« v3.0.6 » → (3, 0, 6) ; None pour une autre étiquette (« signatures »…)."""
+    m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", text or "")
+    return tuple(map(int, m.groups())) if m else None
+
+
+def page(version):
+    return f"https://github.com/{REPO}/releases/tag/v{version}"
+
+
+def newer(settings):
+    """Version plus récente déjà repérée (« 3.0.7 »), ou None."""
+    v = settings["app_update"].get("version")
+    return v if number(v) and number(v) > (number(VERSION) or (0, 0, 0)) else None
+
+
+def due(settings):
+    last = when(settings["app_update"].get("last"))
+    return not settings["offline"] and (last is None or not timedelta(0) <= datetime.now() - last < timedelta(days=1))
+
+
+def check(settings):
+    """Interroge GitHub et retient la dernière version publiée. Renvoie newer()."""
+    found = [number(r.get("tag_name")) for r in netfetch.fetch_json(f"https://api.github.com/repos/{REPO}/releases?per_page=50", timeout=20)
+             if not r.get("draft") and not r.get("prerelease")]
+    best = max((n for n in found if n), default=None)
+    settings["app_update"] = {**settings["app_update"], "last": datetime.now().isoformat(timespec="minutes"),
+                              "version": ".".join(map(str, best)) if best else None}
+    return newer(settings)
+=== malryx/audit.py
+@ 85 1 1
+    reg = [f for f in winsys.registry_findings() if not (settings and settings.is_excluded(winsys.registry_path(f)))]
+=== malryx/clamav.py
+@ 17 0 2
+import queue
+import shutil
+@ 29 1 1
+CHUNK = 1024 * 1024
+@ 32 0 1
+STALL = 180                             # secondes sans aucune donnée reçue : la mise à jour est abandonnée
+@ 112 0 1
+        self._loaded_key = None         # bases chargées en mémoire par clamd
+@ 134 0 12
+    def db_key(self):
+        """Change à chaque mise à jour des bases."""
+        out = []
+        for f in sorted(self.db_dir.glob("*.*")):
+            if f.suffix in (".cvd", ".cld", ".cud", ".hdb", ".hsb", ".ndb", ".ldb", ".yar", ".yara", ".fp", ".sfp", ".ign2"):
+                try:
+                    st = f.stat()
+                    out.append((f.name, st.st_size, st.st_mtime_ns))
+                except OSError:
+                    continue
+        return out
+
+@ 229 1 0
+@ 244 1 1
+            "MaxThreads 12",                    # créés seulement au besoin : l'analyse en utilise jusqu'à 8
+@ 326 1 1
+        self.port, key = _free_port(), self.db_key()
+@ 365 1 1
+                self.state, self._ever_ready, self._loaded_key = "prêt", True, key
+@ 546 1 11
+    def discreet(self, on):
+        """Pendant une analyse, ClamAV laisse passer d'abord les programmes ouverts : l'ordinateur reste fluide (Windows)."""
+        proc = self.proc
+        if IS_WIN and proc is not None:
+            import psutil
+            try:
+                psutil.Process(proc.pid).nice(psutil.BELOW_NORMAL_PRIORITY_CLASS if on else psutil.NORMAL_PRIORITY_CLASS)
+            except psutil.Error:
+                pass
+
+    def _instream(self, data):
+@ 548 7 6
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)     # sinon Windows peut retenir les petits envois jusqu'à 0,2 s
+            head, view = b"zINSTREAM\0", memoryview(data)
+            for i in range(0, len(view), CHUNK):
+                chunk = view[i:i + CHUNK]
+                s.sendall(head + struct.pack("!L", len(chunk))); s.sendall(chunk); head = b""
+            s.sendall(head + struct.pack("!L", 0))
+@ 563 2 3
+    def check(self, data):
+        """Renvoie (nom de la menace ou None, ClamAV a-t-il vraiment répondu ?) : une panne ou un délai dépassé ne doit
+        jamais passer pour « fichier sain »."""
+@ 566 1 3
+            return None, False
+        if len(data) > STREAM_MAX:          # trop gros pour ClamAV, aujourd'hui comme demain : les autres moteurs décident
+            return None, True
+@ 568 4 1
+            resp = self._instream(data)
+@ 574 1 2
+            return None, False
+        return self._found(resp), bool(resp) and resp.endswith(("OK", "FOUND"))
+@ 577 8 1
+        return self.check(data)[0]
+@ 668 12 44
+        lines = queue.Queue()
+
+        def read():
+            for line in p.stdout:
+                lines.put(line.strip())
+            lines.put(None)
+        threading.Thread(target=read, daemon=True, name="freshclam").start()
+        out, size, alive = [], 0, time.monotonic()
+        try:
+            while True:
+                try:
+                    line = lines.get(timeout=1)
+                except queue.Empty:         # rien n'est affiché pendant un gros téléchargement : on suit la taille des fichiers reçus
+                    now = self._incoming()
+                    if now != size:
+                        size, alive = now, time.monotonic()
+                    elif time.monotonic() - alive > STALL:
+                        return False, "\n".join(out[-4:] + ["les serveurs de ClamAV ne répondent plus"])
+                    if on_line:             # peut lever Stopped : l'annulation est prise en compte tout de suite
+                        on_line(f"Signatures ClamAV : {size / 1e6:.0f} Mo reçus" if size else out[-1] if out else "Connexion aux serveurs de ClamAV…")
+                    continue
+                if line is None:
+                    break
+                if line:
+                    out.append(line); alive = time.monotonic()
+                    if on_line:
+                        on_line(line)
+            p.wait()
+        finally:
+            if p.poll() is None:
+                p.kill(); p.wait()
+                for d in self.db_dir.glob("tmp.*"):
+                    shutil.rmtree(d, ignore_errors=True)
+        return p.returncode in (0, 1) and self.has_db(), "\n".join(out[-5:])        # 1 = déjà à jour
+
+    def _incoming(self):
+        """Octets déjà reçus par freshclam dans son dossier temporaire."""
+        n = 0
+        for f in self.db_dir.glob("tmp.*/*"):
+            try:
+                n += f.stat().st_size
+            except OSError:
+                continue
+        return n
+@ 682 0 2
+        """Après une mise à jour. Des bases inchangées ne sont pas relues : cela occupait le processeur une minute par jour,
+        deux fois de suite, pendant laquelle ClamAV ne répondait plus."""
+@ 685 2 4
+            if self.db_key() != self._loaded_key:
+                self.check_db()
+                self._loaded_key = self.db_key()
+                self._command(b"zRELOAD\0")
+=== malryx/cleaner.py
+@ 8 1 2
+from . import privacy, winsys
+from .paths import IS_WIN, in_own_dir
+@ 11 0 2
+OLD_WINDOWS = "Ancienne installation de Windows (Windows.old)"
+PERSONAL = ("Corbeille", OLD_WINDOWS)       # peuvent contenir des fichiers que l'utilisateur voudrait encore récupérer
+@ 23 3 1
+        **{f"Cache de {b['name']}": privacy.trace_paths(b, "Cache", CACHES) for b in privacy.browsers()},
+@ 31 1 1
+        OLD_WINDOWS: [sysdrive / "Windows.old"],
+@ 46 1 2
+CACHES = ("Cache", "Code Cache", "GPUCache", "cache2", "startupCache", "thumbnails")
+DEEP_NAMES = {OLD_WINDOWS, "Journaux de Windows", "Cache d'optimisation de distribution",
+@ 79 9 10
+def _in_use(d):
+    """Dossier temporaire d'un programme en un seul fichier (PyInstaller, comme Malryx lui-même) : il vit tant que le
+    programme tourne, même plusieurs jours. Il n'est supprimé que s'il date d'avant le démarrage de Windows."""
+    if not d.name.startswith("_MEI"):
+        return in_own_dir(d.path)
+    try:
+        import psutil
+        return d.stat(follow_symlinks=False).st_ctime > psutil.boot_time()
+    except Exception:
+        return True
+@ 90 2 2
+def _files(category, root):
+    """(chemin, infos) des fichiers à supprimer. Un fichier temporaire de moins de 24 h est laissé : il peut servir
+@ 93 1 16
+    if root.is_file():
+        yield str(root), root.stat()
+        return
+    temp, thumbs, now = "temporaires" in category.lower(), root.name == "Explorer", time.time()
+    for _, dirs, files in winsys.walk([root]):
+        if temp:
+            dirs[:] = [d for d in dirs if not _in_use(d)]
+        for f in files:
+            if thumbs and not f.name.lower().startswith("thumbcache"):
+                continue
+            try:
+                st = f.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if not temp or now - max(st.st_mtime, st.st_ctime) >= 86400:
+                yield f.path, st
+@ 101 9 2
+            for _, st in _files(name, r):
+                size += st.st_size; count += 1
+@ 147 1 1
+                before = sum(st.st_size for _, st in _files(name, r))
+@ 151 2 1
+            for f, st in _files(name, r):
+@ 154 3 0
+@ 161 1 1
+            if r.name != "Explorer" and r.is_dir():
+@ 163 1 2
+                    for d in dirs:              # dossier vide et tout neuf : un programme va peut-être s'en servir
+                        p = os.path.join(dirpath, d)
+@ 165 1 2
+                            if "temporaires" not in name.lower() or time.time() - os.lstat(p).st_ctime >= 86400:
+                                os.rmdir(p)
+=== malryx/crashlog.py
+@ 142 0 1
+    _purge_old()
+@ 152 1 0
+@ 156 3 3
+    """Avant d'ouvrir le journal : Windows ne laisse pas raccourcir un fichier ouvert."""
+    for p in sorted(log_dir().glob("plantage-*.txt"), reverse=True)[keep:]:
+        try:
