@@ -1,6 +1,6 @@
 # Malryx 3.0.6
 
-Tout le code a été relu et corrigé. Plus de 200 tests automatiques sont maintenant lancés sur un vrai Windows avant chaque compilation : si un seul échoue, rien n'est publié.
+Tout le code a été relu et corrigé. 200 tests automatiques sont maintenant lancés sur un vrai Windows avant chaque compilation : si un seul échoue, rien n'est publié.
 
 ## Nouveautés
 - **Analyse rapide** : le bouton porte maintenant ce nom partout (tableau de bord, page Analyse, zone de notification). Les fichiers déjà vérifiés et inchangés ne sont plus relus. Tout est relu après chaque mise à jour des signatures, et l'analyse complète relit toujours tout. Réglable dans Réglages → Moteurs de détection.
