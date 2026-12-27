@@ -12,6 +12,7 @@ permissions:
 jobs:
   build:
     runs-on: windows-2022
+    timeout-minutes: 60
     env:
       MALRYX_PFX: ${{ secrets.WINDOWS_SIGN_PFX_B64 }}           # clé Atamsphrow (auto-signée CN=Atamsphrow), comme la ligne Flutter
       MALRYX_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGN_PASSWORD }}
