@@ -42,12 +42,30 @@ class Worker(QThread):
 
 
 def stop_all(timeout=3):
-    """Fermeture de Malryx : chaque fil est prié de s'arrêter, et a un peu de temps pour le faire."""
+    """Fermeture de Malryx : chaque fil est prié de s'arrêter, et a un peu de temps pour le faire. Vrai si tous l'ont fait."""
     for w in list(_ALIVE):
         if hasattr(w, "cancel"):
             w.cancel()
     end = time.monotonic() + timeout
-    return all([w.wait(max(0, int(1000 * (end - time.monotonic())))) for w in list(_ALIVE)])
+    while left := [w for w in list(_ALIVE) if w.isRunning()]:
+        if time.monotonic() > end:
+            return False
+        winsys.stop_asking()        # à chaque tour : un même fil peut poser plusieurs questions à PowerShell
+        left[0].wait(50)
+    return True
+
+
+def leave(code):
+    """Fin du programme. Un fil encore occupé (téléchargement, copie depuis un téléphone) n'est pas attendu : Windows l'arrête
+    avec Malryx. Sans cela, Qt affiche une erreur fatale en le détruisant."""
+    if any(w.isRunning() for w in list(_ALIVE)):
+        for s in (sys.stdout, sys.stderr):
+            try:
+                s.flush()
+            except (AttributeError, OSError, ValueError):
+                pass
+        os._exit(code)
+    return code
 
 
 def busy(worker, again):
@@ -364,6 +382,8 @@ class FuncWorker(Worker):
     def run(self):
         try:
             self.result.emit(self.fn(*self.args, **self.kw))
+        except Stopped:             # Malryx se ferme
+            pass
         except Exception as e:
             self.result.emit(e)
 

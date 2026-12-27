@@ -71,17 +71,18 @@ def main():
         app.setStyle("Fusion")
         app.setStyleSheet(QSS)
 
+        from malryx.gui.workers import leave
         if args.selftest:
             from malryx import selftest
-            return selftest.run(app, args.selftest, quick=args.quick, seconds=args.seconds,
-                                require_clamav=args.require_clamav)
+            return leave(selftest.run(app, args.selftest, quick=args.quick, seconds=args.seconds,
+                                      require_clamav=args.require_clamav))
 
         from malryx.gui.main_window import MainWindow, send_to_running
         if send_to_running(args):
             return 0
         w = MainWindow(start_minimized=args.minimized, scan_paths=args.scan)
         app.aboutToQuit.connect(w.cleanup)
-        return app.exec()
+        return leave(app.exec())
     except SystemExit:
         raise
     except BaseException:
