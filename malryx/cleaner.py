@@ -6,9 +6,12 @@ import subprocess
 import time
 from pathlib import Path
 
-from .paths import IS_WIN
+from . import privacy, winsys
+from .paths import IS_WIN, in_own_dir
 
 NO_WINDOW = 0x08000000 if IS_WIN else 0
+OLD_WINDOWS = "Ancienne installation de Windows (Windows.old)"
+PERSONAL = ("Corbeille", OLD_WINDOWS)       # peuvent contenir des fichiers que l'utilisateur voudrait encore récupérer
 
 
 def _env(k, d=""):
@@ -21,15 +24,13 @@ def categories(deep=False):
     cats = {
         "Fichiers temporaires de l'utilisateur": [_env("TEMP")],
         "Fichiers temporaires de Windows": [win / "Temp"],
-        "Cache de Google Chrome": [la / r"Google\Chrome\User Data\Default\Cache", la / r"Google\Chrome\User Data\Default\Code Cache"],
-        "Cache de Microsoft Edge": [la / r"Microsoft\Edge\User Data\Default\Cache", la / r"Microsoft\Edge\User Data\Default\Code Cache"],
-        "Cache de Firefox": list((la / r"Mozilla\Firefox\Profiles").glob("*/cache2")) if (la / r"Mozilla\Firefox\Profiles").exists() else [],
+        **{f"Cache de {b['name']}": privacy.trace_paths(b, "Cache", CACHES) for b in privacy.browsers()},
         "Cache des miniatures": [la / r"Microsoft\Windows\Explorer"],
         "Rapports d'erreurs et vidages": [la / "CrashDumps", _env("PROGRAMDATA", r"C:\ProgramData") / r"Microsoft\Windows\WER\ReportArchive"],
         "Cache de Windows Update": [win / r"SoftwareDistribution\Download"],
     }
     deep_cats = {
-        "Ancienne installation de Windows (Windows.old)": [sysdrive / "Windows.old"],
+        OLD_WINDOWS: [sysdrive / "Windows.old"],
         "Journaux de Windows": [win / "Logs" / "CBS", win / "Logs" / "DISM", win / "Panther"],
         "Cache d'optimisation de distribution": [win / r"ServiceProfiles\NetworkService\AppData\Local\Microsoft\Windows\DeliveryOptimization\Cache",
                                                  win / r"SoftwareDistribution\DeliveryOptimization"],
@@ -44,7 +45,8 @@ def categories(deep=False):
     return {k: [p for p in v if str(p) not in ("", ".") and p.exists()] for k, v in cats.items()}
 
 
-DEEP_NAMES = {"Ancienne installation de Windows (Windows.old)", "Journaux de Windows", "Cache d'optimisation de distribution",
+CACHES = ("Cache", "Code Cache", "GPUCache", "cache2", "startupCache", "thumbnails")
+DEEP_NAMES = {OLD_WINDOWS, "Journaux de Windows", "Cache d'optimisation de distribution",
               "Vidages mémoire du système", "Fichiers d'installation de pilotes obsolètes", "Journaux système"}
 
 
@@ -77,21 +79,37 @@ def clean_all(names, progress=None):
     return freed, warn
 
 
-def _files(root, pattern=None):
-    if root.is_file():
-        yield str(root)
-        return
-    for dirpath, _, files in os.walk(root):
-        for fn in files:
-            if pattern and not fn.lower().startswith(pattern):
-                continue
-            yield os.path.join(dirpath, fn)
+def _in_use(d):
+    """Dossier temporaire d'un programme en un seul fichier (PyInstaller, comme Malryx lui-même) : il vit tant que le
+    programme tourne, même plusieurs jours. Il n'est supprimé que s'il date d'avant le démarrage de Windows."""
+    if not d.name.startswith("_MEI"):
+        return in_own_dir(d.path)
+    try:
+        import psutil
+        return d.stat(follow_symlinks=False).st_ctime > psutil.boot_time()
+    except Exception:
+        return True
 
 
-def _keep_recent(category, st):
-    """Ne jamais supprimer un fichier temporaire de moins de 24 h : il peut être en cours d'utilisation
+def _files(category, root):
+    """(chemin, infos) des fichiers à supprimer. Un fichier temporaire de moins de 24 h est laissé : il peut servir
     (installation, téléchargement, application ouverte)."""
-    return "temporaires" in category.lower() and time.time() - max(st.st_mtime, st.st_ctime) < 86400
+    if root.is_file():
+        yield str(root), root.stat()
+        return
+    temp, thumbs, now = "temporaires" in category.lower(), root.name == "Explorer", time.time()
+    for _, dirs, files in winsys.walk([root]):
+        if temp:
+            dirs[:] = [d for d in dirs if not _in_use(d)]
+        for f in files:
+            if thumbs and not f.name.lower().startswith("thumbcache"):
+                continue
+            try:
+                st = f.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if not temp or now - max(st.st_mtime, st.st_ctime) >= 86400:
+                yield f.path, st
 
 
 def analyse(deep=False):
@@ -99,15 +117,8 @@ def analyse(deep=False):
     for name, roots in categories(deep).items():
         size = count = 0
         for r in roots:
-            pat = "thumbcache" if r.name == "Explorer" else None
-            for f in _files(r, pat):
-                try:
-                    st = os.stat(f)
-                    if _keep_recent(name, st):
-                        continue  # fichiers temporaires en cours d'utilisation
-                    size += st.st_size; count += 1
-                except OSError:
-                    continue
+            for _, st in _files(name, r):
+                size += st.st_size; count += 1
         res.append({"name": name, "size": size, "count": count, "deep": name in DEEP_NAMES})
     res.append({"name": "Corbeille", "size": recycle_bin_size(), "count": None, "deep": False})
     if deep and IS_WIN:
@@ -145,25 +156,23 @@ def clean(names, progress=None):
             continue
         for r in cats.get(name, []):
             if r.name.lower() == "windows.old" and IS_WIN:
-                before = sum(os.path.getsize(f) for f in _files(r) if os.path.exists(f))
+                before = sum(st.st_size for _, st in _files(name, r))
                 _force_remove_tree(r)
                 freed += before if not r.exists() else 0
                 continue
-            pat = "thumbcache" if r.name == "Explorer" else None
-            for f in _files(r, pat):
+            for f, st in _files(name, r):
                 try:
-                    st = os.stat(f)
-                    if _keep_recent(name, st):
-                        continue
                     os.remove(f)
                     freed += st.st_size
                 except OSError:
                     continue
-            if pat is None and r.is_dir():
+            if r.name != "Explorer" and r.is_dir():
                 for dirpath, dirs, _ in os.walk(r, topdown=False):
-                    for d in dirs:
+                    for d in dirs:              # dossier vide et tout neuf : un programme va peut-être s'en servir
+                        p = os.path.join(dirpath, d)
                         try:
-                            os.rmdir(os.path.join(dirpath, d))
+                            if "temporaires" not in name.lower() or time.time() - os.lstat(p).st_ctime >= 86400:
+                                os.rmdir(p)
                         except OSError:
                             pass
     return freed

@@ -1,5 +1,9 @@
 """Composants visuels : bouclier animé, interrupteur, cartes, tableaux."""
-from PySide6.QtCore import Property, QEasingCurve, QPointF, QPropertyAnimation, QRectF, Qt, QTimer, Signal
+import math
+import time
+
+from PySide6.QtCore import (Property, QEasingCurve, QEvent, QItemSelectionModel, QPointF, QPropertyAnimation, QRectF, QSize, Qt,
+                            QTimer, Signal)
 from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPen, QRadialGradient
 from PySide6.QtWidgets import (QAbstractItemView, QFrame, QHBoxLayout, QHeaderView, QLabel, QPushButton, QSizePolicy, QStyledItemDelegate,
                                QTableWidget, QTableWidgetItem, QTreeWidget, QVBoxLayout, QWidget)
@@ -42,8 +46,9 @@ class Toggle(QWidget):
         super().__init__(parent)
         self.setFixedSize(46, 26)
         self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.StrongFocus)
         self._checked = checked
-        self._pos = 1.0 if checked else 0.0
+        self._pos, self._ring = 1.0 if checked else 0.0, False
         # surtout pas « pos » : c'est déjà la position du widget dans Qt, l'animation déplacerait l'interrupteur
         self.anim = QPropertyAnimation(self, b"knob", self)
         self.anim.setDuration(160)
@@ -65,8 +70,22 @@ class Toggle(QWidget):
             self.toggled.emit(v)
 
     def mouseReleaseEvent(self, e):
-        if e.button() == Qt.LeftButton and self.isEnabled():
+        if e.button() == Qt.LeftButton and self.rect().contains(e.position().toPoint()):        # relâché à côté : annulé
             self.setChecked(not self._checked, emit=True)
+
+    def keyPressEvent(self, e):
+        if e.key() in (Qt.Key_Space, Qt.Key_Return, Qt.Key_Enter) and not e.isAutoRepeat():
+            self.setChecked(not self._checked, emit=True)
+        else:
+            super().keyPressEvent(e)
+
+    def focusInEvent(self, e):
+        self._ring = e.reason() in (Qt.TabFocusReason, Qt.BacktabFocusReason)       # contour seulement au clavier
+        super().focusInEvent(e)
+
+    def focusOutEvent(self, e):
+        self._ring = False
+        super().focusOutEvent(e)
 
     def _get(self):
         return self._pos
@@ -90,6 +109,9 @@ class Toggle(QWidget):
         p.drawRoundedRect(QRectF(0, 0, 46, 26), 13, 13)
         p.setBrush(QColor("white"))
         p.drawEllipse(QRectF(3 + self._pos * 20, 3, 20, 20))
+        if self._ring:
+            p.setPen(QPen(QColor("white"), 2)); p.setBrush(Qt.NoBrush)
+            p.drawRoundedRect(QRectF(1, 1, 44, 24), 12, 12)
 
 
 class SettingRow(QWidget):
@@ -106,6 +128,8 @@ class SettingRow(QWidget):
         h.addLayout(v, 1)
         h.addWidget(control, 0, Qt.AlignVCenter)
         self.control = control
+        for t in [control] if isinstance(control, Toggle) else control.findChildren(Toggle):
+            t.setAccessibleName(title)          # lu par le Narrateur de Windows
 
 
 class Shield(QWidget):
@@ -114,28 +138,24 @@ class Shield(QWidget):
         super().__init__(parent)
         self.setMinimumSize(170, 170)
         self.state = "ok"
-        self._pulse = 0.0
-        self.anim = QPropertyAnimation(self, b"pulse", self)
-        self.anim.setDuration(2600)
-        self.anim.setStartValue(0.0); self.anim.setKeyValueAt(0.5, 1.0); self.anim.setEndValue(0.0)
-        self.anim.setLoopCount(-1)
-        self.anim.setEasingCurve(QEasingCurve.InOutSine)
-        self.anim.start()
+        self.beat = QTimer(self, interval=50)       # 20 images par seconde suffisent à une lueur lente, au lieu de 60
+        self.beat.timeout.connect(self.update)
 
     def setState(self, s):
-        self.state = s
-        self.update()
+        if s != self.state:
+            self.state = s
+            self.update()
 
-    def _gp(self):
-        return self._pulse
+    def showEvent(self, e):
+        self.beat.start()
+        super().showEvent(e)
 
-    def _sp(self, v):
-        self._pulse = v
-        self.update()
-
-    pulse = Property(float, _gp, _sp)
+    def hideEvent(self, e):
+        self.beat.stop()            # autre page ou fenêtre réduite : plus aucun calcul
+        super().hideEvent(e)
 
     def paintEvent(self, _):
+        pulse = (1 - math.cos(time.monotonic() * 2 * math.pi / 2.6)) / 2
         col = QColor({"ok": C["ok"], "warn": C["warn"], "bad": C["bad"], "off": C["muted"]}[self.state])
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
@@ -143,7 +163,7 @@ class Shield(QWidget):
         s = min(w, h)
         cx, cy = w / 2, h / 2
         glow = QRadialGradient(QPointF(cx, cy), s / 2)
-        g = QColor(col); g.setAlpha(int(55 + 45 * self._pulse))
+        g = QColor(col); g.setAlpha(int(55 + 45 * pulse))
         glow.setColorAt(0, g); g2 = QColor(col); g2.setAlpha(0); glow.setColorAt(1, g2)
         p.setPen(Qt.NoPen); p.setBrush(QBrush(glow))
         p.drawEllipse(QPointF(cx, cy), s / 2, s / 2)
@@ -238,13 +258,36 @@ class _PathDelegate(QStyledItemDelegate):
         option.textElideMode = Qt.ElideMiddle
 
 
+class Hint(QLabel):
+    """Message au milieu d'un tableau ou d'une liste vide : que faire, ou pourquoi il n'y a rien. Disparaît à la première ligne."""
+    def __init__(self, view, text=""):
+        super().__init__(text, view.viewport())
+        self.setProperty("muted", True)
+        self.setAlignment(Qt.AlignCenter); self.setWordWrap(True); self.setMargin(20)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self._m = m = view.model()
+        for sig in (m.rowsInserted, m.rowsRemoved, m.modelReset):
+            sig.connect(self._check)
+        view.viewport().installEventFilter(self)
+        self._check()
+
+    def eventFilter(self, _view, e):
+        if e.type() == QEvent.Resize:
+            self.resize(e.size())
+        return False
+
+    def _check(self, *_):
+        self.setVisible(not self._m.rowCount())
+
+
 class Table(QTableWidget):
     """Colonnes à la largeur de leur contenu, sans jamais écraser la colonne extensible : un texte très long
     dans une autre colonne est coupé par « … » (texte complet dans l'infobulle et la fiche de détail)."""
     STRETCH_MIN = 0.30          # part de la largeur toujours réservée à la colonne extensible
 
-    def __init__(self, headers, stretch_col=None, parent=None, path_col=None):
+    def __init__(self, headers, stretch_col=None, parent=None, path_col=None, hint=""):
         super().__init__(0, len(headers), parent)
+        self.hint = Hint(self, hint)
         self.setHorizontalHeaderLabels(headers)
         self.verticalHeader().hide()
         self.setAlternatingRowColors(True)
@@ -267,6 +310,9 @@ class Table(QTableWidget):
         self._fit_timer.timeout.connect(self.fit_columns)
         for sig in (self.model().rowsInserted, self.model().rowsRemoved, self.model().dataChanged):
             sig.connect(lambda *_: self._fit_timer.start())
+
+    def sizeHint(self):
+        return super().sizeHint().boundedTo(QSize(256, 130))        # le tableau prend la place qui reste, il n'en réclame pas
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
@@ -302,6 +348,26 @@ class Table(QTableWidget):
                 it.setData(Qt.UserRole, data)
             self.setItem(r, c, it)
         return r
+
+    def refill(self, rows, key):
+        """Remplace le contenu sans perdre la sélection ni la position. rows : [(valeurs, donnée)] ; key(donnée) : ce qui identifie
+        une ligne d'une actualisation à l'autre."""
+        picked, pos = {key(d) for _, d in self.selected_data()}, self.verticalScrollBar().value()
+        self.setUpdatesEnabled(False)
+        self.setRowCount(0)
+        for values, d in rows:
+            r = self.add_row(values, data=d)
+            if key(d) in picked:
+                self.selectionModel().select(self.model().index(r, 0), QItemSelectionModel.Select | QItemSelectionModel.Rows)
+        self.verticalScrollBar().setValue(pos)
+        self.setUpdatesEnabled(True)
+
+    def set_verdict(self, r, col, res):
+        """Verdict d'une analyse dans une cellule, avec ses raisons dans l'infobulle."""
+        it = QTableWidgetItem(res["verdict"])
+        it.setForeground(QColor(VERDICT_COLORS.get(res["verdict"], C["muted"])))
+        it.setToolTip("\n".join(res.get("reasons", [])))
+        self.setItem(r, col, it)
 
     def selected_data(self):
         rows = sorted({i.row() for i in self.selectedItems()})

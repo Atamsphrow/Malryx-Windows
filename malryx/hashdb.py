@@ -1,10 +1,10 @@
-"""Base de signatures compacte : millions de hashes MD5 / SHA-256 en mémoire partagée (mmap).
+"""Base de signatures compacte : des millions de hashes MD5 / SHA-256.
 
 Format binaire « MLRXH1 » (produit par tools/build_signatures.py) :
     magic(8) | version(4) | date(8, epoch) | n_sha256(4) | n_md5(4) | [sha256 triés, 32 o] | [md5 triés, 16 o]
-Recherche par dichotomie directement dans le fichier : ~32 Mo pour 1 million de SHA-256, aucun temps de chargement.
+Le fichier est lu en mémoire (~32 Mo pour 1 million de SHA-256) puis refermé : s'il restait ouvert, Windows refuserait
+de le remplacer pendant une mise à jour des signatures. Recherche par dichotomie.
 """
-import mmap
 import os
 import struct
 from datetime import datetime
@@ -16,7 +16,7 @@ HEADER = struct.Struct("<8sIqII")
 
 class HashDB:
     def __init__(self, path=None):
-        self.path, self.mm, self.fh = None, None, None
+        self.path, self.data = None, None
         self.n_sha = self.n_md5 = 0
         self.version, self.date = 0, None
         if path and Path(path).exists():
@@ -24,32 +24,28 @@ class HashDB:
 
     def open(self, path):
         self.close()
-        fh = open(path, "rb")
-        mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
-        magic, ver, date, n_sha, n_md5 = HEADER.unpack_from(mm, 0)
-        if magic != MAGIC or HEADER.size + n_sha * 32 + n_md5 * 16 != len(mm):
-            mm.close(); fh.close()
-            raise ValueError(f"base de signatures invalide : {path}")
-        self.path, self.fh, self.mm = str(path), fh, mm
+        data = Path(path).read_bytes()
+        magic, ver, date, n_sha, n_md5 = HEADER.unpack_from(data, 0) if len(data) >= HEADER.size else (b"", 0, 0, 0, 0)
+        if magic != MAGIC or HEADER.size + n_sha * 32 + n_md5 * 16 != len(data):
+            raise ValueError(f"base de signatures invalide ou tronquée : {path}")
+        self.path, self.data = str(path), data
         self.version, self.n_sha, self.n_md5 = ver, n_sha, n_md5
         self.date = datetime.fromtimestamp(date) if date else None
 
     def close(self):
-        if self.mm:
-            self.mm.close(); self.fh.close()
-        self.mm = self.fh = None
+        self.data = None
         self.n_sha = self.n_md5 = 0
 
     def __len__(self):
         return self.n_sha + self.n_md5
 
-    def _search(self, offset, count, width, key):
+    @staticmethod
+    def _search(data, offset, count, width, key):
         lo, hi = 0, count
-        mm = self.mm
         while lo < hi:
             mid = (lo + hi) // 2
             pos = offset + mid * width
-            v = mm[pos:pos + width]
+            v = data[pos:pos + width]
             if v < key:
                 lo = mid + 1
             elif v > key:
@@ -59,14 +55,12 @@ class HashDB:
         return False
 
     def has_sha256(self, hexdigest):
-        if not self.mm or not self.n_sha:
-            return False
-        return self._search(HEADER.size, self.n_sha, 32, bytes.fromhex(hexdigest))
+        data = self.data         # référence gardée : une mise à jour peut fermer la base pendant la recherche
+        return bool(data) and self._search(data, HEADER.size, self.n_sha, 32, bytes.fromhex(hexdigest))
 
     def has_md5(self, hexdigest):
-        if not self.mm or not self.n_md5:
-            return False
-        return self._search(HEADER.size + self.n_sha * 32, self.n_md5, 16, bytes.fromhex(hexdigest))
+        data = self.data
+        return bool(data) and self._search(data, HEADER.size + self.n_sha * 32, self.n_md5, 16, bytes.fromhex(hexdigest))
 
 
 def build(out_path, sha256_iter=(), md5_iter=(), version=1):

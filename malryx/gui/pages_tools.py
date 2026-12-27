@@ -1,18 +1,18 @@
-"""Page Outils : audit de sécurité, nettoyage, gestionnaire de démarrage, processus, journal."""
+"""Page Outils : audit de sécurité, processus, journal."""
+import os
 from pathlib import Path
 
 from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QPainter, QPen
-from PySide6.QtWidgets import (QCheckBox, QHBoxLayout, QPlainTextEdit, QTabWidget, QVBoxLayout, QWidget,
-                               QTableWidgetItem)
+from PySide6.QtWidgets import QHBoxLayout, QPlainTextEdit, QTabWidget, QVBoxLayout, QWidget
 
-from .. import audit, cleaner, history, treat, winsys
+from .. import audit, history, treat, winsys
 from ..engine import MALWARE, SUSPECT
 from ..paths import data_dir
-from .common import Page, btn, confirm, info, offer_admin
+from .common import Page, btn, choose, confirm, info, offer_admin
 from .theme import C, icon
-from .widgets import Card, Table, icon_label, label
-from .workers import FuncWorker, TaskWorker
+from .widgets import Card, Table, label
+from .workers import FuncWorker, TaskWorker, busy
 
 
 class Gauge(QWidget):
@@ -41,12 +41,12 @@ class Gauge(QWidget):
 
 class ToolsPage(Page):
     def __init__(self, app):
-        super().__init__(app, "Outils", "Audit de sécurité, processus et journal", scroll=False)
+        super().__init__(app, "Outils", "Audit de sécurité, processus et journal")
+        self.verdicts = {}          # programme -> résultat d'analyse, gardé quand la liste est actualisée
         self.tabs = QTabWidget()
         self.tabs.addTab(self._audit(), "Audit de sécurité")
         self.tabs.addTab(self._procs(), "Processus")
         self.tabs.addTab(self._journal(), "Journal")
-        self._clean(); self._startup()  # désormais dans les pages Nettoyage et Performances
         self.tabs.currentChanged.connect(self._tab)
         self.body.addWidget(self.tabs, 1)
 
@@ -74,19 +74,22 @@ class ToolsPage(Page):
         tv.addWidget(self.a_btn, 0, Qt.AlignLeft); tv.addStretch()
         h.addLayout(tv, 1)
         v.addWidget(top)
-        self.a_table = Table(["", "Point de contrôle", "État", ""], stretch_col=2)
+        self.a_table = Table(["", "Point de contrôle", "État", ""], stretch_col=2, hint="Cliquez sur « Lancer l'audit » pour vérifier les réglages de Windows.")
         self.a_table.setColumnWidth(0, 34)
         v.addWidget(self.a_table, 1)
         return w
 
     def run_audit(self):
-        self.a_btn.setEnabled(False); self.a_btn.setText("  Audit en cours…")
+        if busy(getattr(self, "_aw", None), self.run_audit):
+            return
+        self.a_btn.setEnabled(False); self.a_btn.setText("  Audit en cours…"); self.a_table.hint.setText("Audit en cours…")
         self._aw = FuncWorker(audit.run, self.app.settings, self.app.clamav)
         self._aw.result.connect(self._audit_done)
         self._aw.start()
 
     def _audit_done(self, checks):
         self.a_btn.setEnabled(True); self.a_btn.setText("  Relancer l'audit")
+        self.a_table.hint.setText("")
         if isinstance(checks, Exception):
             info(self, "Audit", str(checks)); return
         sc = audit.score(checks)
@@ -125,194 +128,119 @@ class ToolsPage(Page):
             except OSError as e:
                 info(self, "Correction", str(e))
 
-    # ---------- nettoyage ----------
-    def _clean(self):
-        w, v = self._box()
-        top = QHBoxLayout()
-        self.c_info = label("Libérez de l'espace en supprimant les fichiers inutiles. Vos documents ne sont jamais touchés.", muted=True, wrap=True)
-        top.addWidget(self.c_info, 1)
-        self.c_an = btn("Analyser", "search", slot=self._clean_scan)
-        self.c_go = btn("  Nettoyer", "trash", "Primary", slot=self._clean_go); self.c_go.setEnabled(False)
-        top.addWidget(self.c_an); top.addWidget(self.c_go)
-        v.addLayout(top)
-        self.c_table = Table(["", "Catégorie", "Fichiers", "Taille"], stretch_col=1)
-        self.c_table.setColumnWidth(0, 34)
-        v.addWidget(self.c_table, 1)
-        return w
-
-    def _clean_scan(self):
-        self.c_an.setEnabled(False); self.c_info.setText("Analyse des fichiers inutiles…")
-        self._cw = FuncWorker(cleaner.analyse); self._cw.result.connect(self._clean_list); self._cw.start()
-
-    def _clean_list(self, res):
-        self.c_an.setEnabled(True)
-        if isinstance(res, Exception):
-            self.c_info.setText(str(res)); return
-        self.c_table.setRowCount(0)
-        total = 0
-        for c in res:
-            r = self.c_table.add_row(["", c["name"], c["count"] if c["count"] is not None else "—", cleaner.human(c["size"])], data=c)
-            it = self.c_table.item(r, 0)
-            it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
-            it.setCheckState(Qt.Checked if c["size"] and "Windows Update" not in c["name"] else Qt.Unchecked)
-            total += c["size"]
-        self.c_info.setText(f"{cleaner.human(total)} peuvent être libérés.")
-        self.c_go.setEnabled(total > 0)
-
-    def _clean_go(self):
-        names = [d["name"] for r, d in self.c_table.all_data() if self.c_table.item(r, 0).checkState() == Qt.Checked]
-        if not names or not confirm(self, "Nettoyage", "Supprimer définitivement les fichiers des catégories cochées ?", "Nettoyer"):
-            return
-        self.c_go.setEnabled(False); self.c_info.setText("Nettoyage en cours…")
-        self._cw2 = FuncWorker(cleaner.clean, names)
-        self._cw2.result.connect(lambda n: (self.c_info.setText(f"{cleaner.human(n) if not isinstance(n, Exception) else n} libérés."),
-                                            self.app.log(f"Nettoyage : {cleaner.human(n) if not isinstance(n, Exception) else n} libérés"),
-                                            self._clean_scan()))
-        self._cw2.start()
-
-    # ---------- démarrage ----------
-    def _startup(self):
-        w, v = self._box()
-        top = QHBoxLayout()
-        top.addWidget(label("Programmes lancés au démarrage de Windows. Désactivez ceux que vous ne connaissez pas.", muted=True, wrap=True), 1)
-        top.addWidget(btn("Actualiser", "refresh", slot=self._load_startup))
-        top.addWidget(btn("Analyser", "search", slot=self._scan_startup))
-        top.addWidget(btn("Activer / Désactiver", "zap", slot=self._toggle_startup))
-        v.addLayout(top)
-        self.st_table = Table(["Nom", "État", "Source", "Commande", "Verdict"], stretch_col=3)
-        v.addWidget(self.st_table, 1)
-        return w
-
-    def _load_startup(self):
-        self._sw = FuncWorker(winsys.all_startup_items)
-        self._sw.result.connect(self._startup_loaded); self._sw.start()
-
-    def _startup_loaded(self, items):
-        if isinstance(items, Exception):
-            return
-        self.st_table.setRowCount(0)
-        for it in items:
-            state = "Désactivé" if it.get("disabled") or str(it.get("state")) in ("1", "Disabled") else "Activé"
-            self.st_table.add_row([it["name"], state, it["source"], it["command"], ""], data=it)
-
-    def _scan_startup(self):
-        def work():
-            out = []
-            for r, it in self.st_table.all_data():
-                exe = it.get("exe")
-                out.append((r, self.app.engine.scan_file(exe) if exe and Path(exe).exists()
-                            else {"verdict": "INTROUVABLE" if exe else "—"}))
-            return out
-        self._ssw = FuncWorker(work)
-        self._ssw.result.connect(self._startup_scanned); self._ssw.start()
-
-    def _startup_scanned(self, res):
-        if isinstance(res, Exception):
-            return
-        from .theme import VERDICT_COLORS
-        for r, x in res:
-            it = QTableWidgetItem(x["verdict"])
-            it.setForeground(QColor(VERDICT_COLORS.get(x["verdict"], C["muted"])))
-            it.setToolTip("\n".join(x.get("reasons", [])))
-            self.st_table.setItem(r, 4, it)
-
-    def _toggle_startup(self):
-        sel = self.st_table.selected_data()
-        if not sel:
-            return
-        for r, it in sel:
-            enable = self.st_table.item(r, 1).text() == "Désactivé"
-            try:
-                if winsys.set_startup_item(it, enable):
-                    self.app.log(f"Démarrage : {it['name']} {'activé' if enable else 'désactivé'}")
-            except PermissionError:
-                info(self, "Démarrage", "Droits administrateur requis pour cet élément.")
-            except OSError as e:
-                info(self, "Démarrage", str(e))
-        self._load_startup()
-
     # ---------- processus ----------
     def _procs(self):
         w, v = self._box()
         top = QHBoxLayout()
         self.p_info = label("", muted=True); v.addWidget(self.p_info); top.addStretch()
-        top.addWidget(btn("Actualiser", "refresh", slot=self._load_procs))
-        top.addWidget(btn("Analyser tout", "search", slot=self._scan_procs))
-        top.addWidget(btn("Ouvrir l'emplacement", "folder", slot=self._proc_loc))
-        top.addWidget(btn("Arrêter le processus", "stop", "Danger", slot=self._kill))
+        self.p_scan = btn("Analyser tout", "search", slot=self._scan_procs)
+        self.p_kill = btn("Arrêter le processus", "stop", "Danger", slot=self._kill)
+        for b in (btn("Actualiser", "refresh", slot=self._load_procs), self.p_scan,
+                  btn("Ouvrir l'emplacement", "folder", slot=self._proc_loc), self.p_kill):
+            top.addWidget(b)
         v.addLayout(top)
-        self.p_table = Table(["Processus", "PID", "Utilisateur", "Mémoire", "Chemin", "Verdict"], stretch_col=4)
+        self.p_table = Table(["Processus", "PID", "Utilisateur", "Mémoire", "Chemin", "Verdict"], stretch_col=4, hint="Lecture des processus…")
         v.addWidget(self.p_table, 1)
         return w
 
     def _load_procs(self):
-        procs = winsys.process_list()
-        self.p_table.setRowCount(0)
-        for p in procs:
-            self.p_table.add_row([p["name"], p["pid"], p["user"], f"{p['mem']:.0f} Mo", p["exe"], ""], data=p)
+        if busy(getattr(self, "_plw", None), self._load_procs):
+            return
+        self._plw = FuncWorker(winsys.process_list); self._plw.result.connect(self._procs_loaded); self._plw.start()
+
+    def _procs_loaded(self, procs):
+        self.p_table.hint.setText("")
+        if isinstance(procs, Exception):
+            self.p_info.setText(str(procs)); return
+        self.p_table.refill([([p["name"], p["pid"], p["user"], f"{p['mem']:.0f} Mo", p["exe"], ""], p) for p in procs],
+                            key=lambda p: (p["pid"], p["born"]))
+        self._show_verdicts()
         self.p_info.setText(f"{len(procs)} processus en cours")
 
-    def _scan_procs(self):
-        self.p_info.setText("Analyse des processus…")
-        rows = self.p_table.all_data()
+    def _show_verdicts(self):
+        for r, p in self.p_table.all_data():
+            if p["exe"] in self.verdicts:
+                self.p_table.set_verdict(r, 5, self.verdicts[p["exe"]])
 
-        def work():
-            cache, out = {}, []
-            for r, p in rows:
-                exe = p["exe"]
-                if exe and exe not in cache and Path(exe).exists():
-                    cache[exe] = self.app.engine.scan_file(exe)
-                out.append((r, cache.get(exe)))
+    def _scan_procs(self):
+        exes = list(dict.fromkeys(p["exe"] for _, p in self.p_table.all_data() if p["exe"]))
+        if not exes:
+            return
+        self.p_scan.setEnabled(False)
+
+        def work(progress):
+            out = {}
+            for i, exe in enumerate(exes):
+                progress(f"Analyse des programmes en cours… {i + 1}/{len(exes)}")
+                if Path(exe).exists():
+                    out[exe] = self.app.engine.scan_file(exe)
             return out
-        self._pw = FuncWorker(work)
+        self._pw = TaskWorker(work); self._pw.progress.connect(self.p_info.setText)
         self._pw.result.connect(self._procs_scanned); self._pw.start()
 
     def _procs_scanned(self, res):
+        self.p_scan.setEnabled(True)
         if isinstance(res, Exception):
-            return
-        from .theme import VERDICT_COLORS
-        bad = 0
-        for r, x in res:
-            v = x["verdict"] if x else "—"
-            bad += v in (MALWARE, SUSPECT)
-            it = QTableWidgetItem(v); it.setForeground(QColor(VERDICT_COLORS.get(v, C["muted"])))
-            if x:
-                it.setToolTip("\n".join(x["reasons"])); it.setData(Qt.UserRole, x)
-            self.p_table.setItem(r, 5, it)
-        self.p_info.setText(f"Analyse terminée · {bad} processus à risque")
+            self.p_info.setText(str(res)); return
+        self.verdicts.update(res)
+        self._show_verdicts()
+        bad = [r for r in res.values() if r["verdict"] == MALWARE]
+        self.app.threats.add(bad)
+        self.p_info.setText(f"Analyse terminée : {len(res)} programme(s), {len(bad)} malveillant(s), "
+                            f"{sum(r['verdict'] == SUSPECT for r in res.values())} à vérifier")
+        if bad and choose(self, "Processus", f"{len(bad)} programme(s) malveillant(s) en cours d'exécution.", ["Voir et traiter"], True) == 0:
+            self.app.show_threats()
 
     def _proc_loc(self):
-        sel = self.p_table.selected_data()
-        if sel and sel[0][1]["exe"]:
-            winsys.open_location(sel[0][1]["exe"])
+        sel = [p for _, p in self.p_table.selected_data()]
+        if not sel:
+            info(self, "Processus", "Cliquez d'abord sur un processus de la liste.")
+        elif sel[0]["exe"]:
+            winsys.open_location(sel[0]["exe"])
+        else:
+            info(self, "Processus", "Windows ne donne pas l'emplacement de ce processus.")
 
     def _kill(self):
-        sel = self.p_table.selected_data()
+        sel = [p for _, p in self.p_table.selected_data()]
+        vital = [p for p in sel if winsys.is_vital(p)]
+        sel = [p for p in sel if not winsys.is_vital(p)]
+        if vital:
+            info(self, "Arrêter", "Windows a besoin de ces processus pour fonctionner, Malryx ne les arrête pas : " +
+                 ", ".join(dict.fromkeys(p["name"] for p in vital)) + ".")
+        elif not sel:
+            info(self, "Arrêter", "Cliquez d'abord sur un processus de la liste (Ctrl + clic pour plusieurs).")
         if not sel:
             return
-        names = ", ".join(p["name"] for _, p in sel)
-        if not confirm(self, "Arrêter", f"Arrêter {names} ?\nLes données non enregistrées seront perdues.", "Arrêter", True):
+        names = "\n".join(f"• {p['name']}" for p in sel[:10]) + (f"\n… et {len(sel) - 10} autre(s)" if len(sel) > 10 else "")
+        if not confirm(self, "Arrêter", f"Arrêter ces processus ?\n\n{names}\n\nLes données non enregistrées seront perdues.", "Arrêter", True):
             return
-        bad, denied = {}, []
-        for r, p in sel:
-            res = self.p_table.item(r, 5).data(Qt.UserRole) if self.p_table.item(r, 5) else None
-            if res and res.get("verdict") == MALWARE:
-                bad[p["exe"]] = res
-            if not winsys.kill_pid(p["pid"]) and winsys.pid_running(p["pid"]) and p["exe"] not in bad:
-                denied.append(p["name"])
+        self.p_kill.setEnabled(False)
+        self._kw = FuncWorker(lambda: [(p, winsys.kill_pid(p["pid"], p["born"])) for p in sel])
+        self._kw.result.connect(self._killed); self._kw.start()
+
+    def _killed(self, res):
+        self.p_kill.setEnabled(True)
         self._load_procs()
+        if isinstance(res, Exception):
+            info(self, "Arrêter", str(res)); return
+        for p, ok in res:
+            if ok:
+                self.app.log(f"Processus arrêté : {p['name']} ({p['pid']})")
+        bad = {p["exe"]: self.verdicts[p["exe"]] for p, _ in res if self.verdicts.get(p["exe"], {}).get("verdict") == MALWARE}
+        denied = [p["name"] for p, ok in res if not ok and p["exe"] not in bad]
         if denied:
             offer_admin(self, "Arrêter", "Windows a refusé l'arrêt de : " + ", ".join(denied[:8]) + ".")
-        if bad and confirm(self, "Quarantaine", "Mettre en quarantaine ?\n" + "\n".join(bad), "Oui"):
+        if bad and confirm(self, "Quarantaine", "Mettre en quarantaine ?\n" + "\n".join(bad), "Mettre en quarantaine"):
             self._qw = TaskWorker(treat.neutralize, list(bad.values()))
             self._qw.result.connect(self._treated); self._qw.start()
 
     def _treated(self, res):
         if isinstance(res, Exception):
             info(self, "Quarantaine", str(res)); return
-        for r, action, _ in res:
-            if action:
-                history.add("Processus", r, "arrêté + quarantaine")
+        done = [r for r, action, _ in res if action]
+        for r in done:
+            history.add("Processus", r, "arrêté + quarantaine")
+        self.app.close_threats(done, treated=True)
         info(self, "Quarantaine", treat.summary(res))
         self._load_procs()
 
@@ -328,9 +256,13 @@ class ToolsPage(Page):
         return w
 
     def _load_journal(self):
-        p = data_dir("malryx.log")
-        text = p.read_text(encoding="utf-8", errors="ignore") if p.exists() else ""
-        self.j_text.setPlainText("\n".join(text.splitlines()[-1500:]))
+        try:
+            with open(data_dir("malryx.log"), "rb") as f:       # la fin seulement : le journal peut faire plusieurs mégaoctets
+                f.seek(max(0, os.fstat(f.fileno()).st_size - 300_000))
+                text = f.read().decode("utf-8", errors="ignore")
+        except OSError:
+            text = ""
+        self.j_text.setPlainText("\n".join(text.splitlines()[-1500:]) or "Le journal est vide.")
         self.j_text.verticalScrollBar().setValue(self.j_text.verticalScrollBar().maximum())
 
     def on_show(self):

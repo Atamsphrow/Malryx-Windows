@@ -74,7 +74,8 @@ def icon(name, color=C["text"], size=20):
     return ic
 
 
-CHECK = resource("assets", "check.svg").as_posix()      # coche blanche des cases (Qt n'en dessine plus dès qu'un style est donné)
+# coche des cases, flèches des listes et des nombres : Qt n'en dessine plus dès qu'un style est donné
+CHECK, DOWN, UP = (resource("assets", f"{n}.svg").as_posix() for n in ("check", "bas", "haut"))
 
 QSS = f"""
 * {{ font-family: "Segoe UI Variable", "Segoe UI", "Inter", "Noto Sans", sans-serif; font-size: 10pt; color: {C['text']}; }}
@@ -99,14 +100,17 @@ QPushButton:pressed {{ background: {C['border']}; }}
 QPushButton:disabled {{ color: {C['muted']}; background: {C['card']}; }}
 QPushButton#Primary {{ background: {C['accent']}; border: none; color: white; }}
 QPushButton#Primary:hover {{ background: {C['accent2']}; }}
+QPushButton#Primary:disabled {{ background: {C['card2']}; color: {C['muted']}; }}
 QPushButton#Small {{ padding: 1px 12px; font-size: 9pt; margin: 0; border-color: {C['muted']}; }}
 QPushButton#Danger {{ background: transparent; border: 1px solid {C['bad']}; color: {C['bad']}; }}
 QPushButton#Danger:hover {{ background: {C['bad']}; color: white; }}
+QPushButton#Danger:disabled {{ border-color: {C['border']}; color: {C['muted']}; }}
 QPushButton#Big {{ padding: 16px; font-size: 10.5pt; text-align: left; border-radius: 12px; background: {C['card']}; }}
 QPushButton#Big:hover {{ background: {C['card2']}; }}
 QLineEdit, QComboBox, QPlainTextEdit, QListWidget {{ background: {C['bg']}; border: 1px solid {C['border']}; border-radius: 8px; padding: 6px 8px; selection-background-color: {C['accent']}; }}
 QLineEdit:focus, QComboBox:focus {{ border-color: {C['accent']}; }}
-QComboBox::drop-down {{ border: none; width: 22px; }}
+QComboBox::drop-down {{ border: none; width: 26px; }}
+QComboBox::down-arrow {{ image: url("{DOWN}"); width: 12px; height: 12px; }}
 QComboBox QAbstractItemView {{ background: {C['card2']}; border: 1px solid {C['border']}; selection-background-color: {C['accent']}; }}
 QPlainTextEdit {{ font-family: "Cascadia Mono", "Consolas", "DejaVu Sans Mono", monospace; font-size: 9pt; }}
 QTableWidget {{ background: {C['card']}; border: 1px solid {C['border']}; border-radius: 12px; gridline-color: transparent;
@@ -138,7 +142,7 @@ QToolTip {{ background: {C['card2']}; color: {C['text']}; border: 1px solid {C['
 QMenu {{ background: {C['card2']}; border: 1px solid {C['border']}; padding: 6px; border-radius: 8px; }}
 QMenu::item {{ padding: 7px 22px; border-radius: 6px; }}
 QMenu::item:selected {{ background: {C['accent']}; }}
-QScrollArea {{ border: none; background: transparent; }}
+QScrollArea, QScrollArea > QWidget > QWidget {{ border: none; background: transparent; }}
 QMessageBox {{ background: {C['card']}; }}
 QDialog {{ background: {C['card']}; }}
 QTabWidget::pane {{ border: none; top: -1px; }}
@@ -152,5 +156,10 @@ QTabBar::tab:selected {{ color: {C['text']}; border-bottom: 2px solid {C['accent
     background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #3a1620, stop:1 #161a23); }}
 #Chip {{ background: {C['card2']}; border-radius: 10px; padding: 3px 10px; font-size: 8.5pt; font-weight: 600; }}
 #Banner {{ border-radius: 12px; padding: 4px; }}
-QTimeEdit, QSpinBox {{ background: {C['bg']}; border: 1px solid {C['border']}; border-radius: 8px; padding: 5px 8px; }}
+QTimeEdit, QSpinBox {{ background: {C['bg']}; border: 1px solid {C['border']}; border-radius: 8px; padding: 5px 24px 5px 8px; }}
+QTimeEdit::up-button, QSpinBox::up-button {{ subcontrol-origin: border; subcontrol-position: top right; width: 22px; border: none; margin: 2px 2px 0 0; }}
+QTimeEdit::down-button, QSpinBox::down-button {{ subcontrol-origin: border; subcontrol-position: bottom right; width: 22px; border: none; margin: 0 2px 2px 0; }}
+QTimeEdit::up-button:hover, QSpinBox::up-button:hover, QTimeEdit::down-button:hover, QSpinBox::down-button:hover {{ background: {C['border']}; border-radius: 4px; }}
+QTimeEdit::up-arrow, QSpinBox::up-arrow {{ image: url("{UP}"); width: 10px; height: 10px; }}
+QTimeEdit::down-arrow, QSpinBox::down-arrow {{ image: url("{DOWN}"); width: 10px; height: 10px; }}
 """

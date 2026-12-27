@@ -142,7 +142,8 @@ def step_clamav(out):
 def step_web(out):
     from malryx import webprotect   # mêmes sources et même contrôle que l'application
     found = webprotect.fetch_list()
-    (out / "web-blocklist.txt").write_text("\n".join(sorted(found)) + "\n", encoding="utf-8", newline="\n")
+    today = datetime.now(timezone.utc).isoformat(timespec="minutes")            # datée elle-même : elle peut être plus récente que le pack
+    (out / "web-blocklist.txt").write_text(f"{webprotect.DATED}{today}\n" + "\n".join(sorted(found)) + "\n", encoding="utf-8", newline="\n")
     print(f"Protection Web : {len(found)} domaines")
 
 

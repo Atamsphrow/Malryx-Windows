@@ -1,9 +1,10 @@
 """« Analyser mon PC » : analyse globale façon AVG, problèmes réels par catégorie, « Tout corriger »."""
 from PySide6.QtCore import QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter, QPen
-from PySide6.QtWidgets import QFrame, QGridLayout, QHBoxLayout, QStackedWidget, QTableWidgetItem, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QTableWidgetItem, QVBoxLayout, QWidget
 
-from .. import pcscan
+from .. import pcscan, winsys
+from ..paths import data_dir
 from .common import Page, btn, fmt_date, info
 from .theme import C, icon
 from .widgets import Card, SelectAll, Table, icon_label, label
@@ -11,8 +12,9 @@ from .workers import PcScanWorker, TaskWorker
 
 CAT_ICON = {"Sécurité": ("shield", C["bad"]), "Performances": ("zap", C["warn"]),
             "Espace disque": ("disk", C["info"]), "Confidentialité": ("eye", C["accent"])}
-NAV_FOR = {"review_threats": "history", "audit": "tools", "startup": "performance", "sleep": "performance",
-           "health": "performance", "realtime": None}
+# problème → (page, onglet) où l'utilisateur peut agir
+WHERE = {"audit": ("tools", 0), "startup": ("performance", 0), "sleep": ("performance", 1), "health": ("performance", 3),
+         "cleanup": ("cleanup", 0), "signatures": ("settings", None)}
 
 
 def short(t, n=36):
@@ -20,18 +22,18 @@ def short(t, n=36):
 
 
 class Ring(QWidget):
-    def __init__(self, size=210):
+    def __init__(self, size=150):
         super().__init__()
         self.setFixedSize(size, size)
         self.value, self.text, self.sub, self.color, self.spin = 0.0, "", "", C["accent"], 0
         self.t = QTimer(self); self.t.timeout.connect(self._step)
 
     def _step(self):
-        self.spin = (self.spin + 6) % 360; self.update()
+        self.spin = (self.spin + 12) % 360; self.update()
 
     def set(self, value, text, sub="", color=C["accent"], busy=False):
         self.value, self.text, self.sub, self.color = value, text, sub, color
-        self.t.start(16) if busy else self.t.stop()
+        self.t.start(33) if busy else self.t.stop()
         self.update()
 
     def paintEvent(self, _):
@@ -52,9 +54,9 @@ class Ring(QWidget):
 
 class PcScanPage(Page):
     def __init__(self, app):
-        super().__init__(app, "Analyse du PC", "Menaces, sécurité, espace, performances et confidentialité en une seule analyse", scroll=False)
+        super().__init__(app, "Analyse du PC", "Menaces, sécurité, espace, performances et confidentialité en une seule analyse")
         self.problems = []
-        self.worker = None
+        self.worker = self._fw = None
         top = Card(); h = QHBoxLayout(); top.lay.addLayout(h)
         self.ring = Ring(); h.addWidget(self.ring); h.addSpacing(20)
         v = QVBoxLayout(); v.addStretch()
@@ -68,7 +70,7 @@ class PcScanPage(Page):
         self.go_btn.setMinimumHeight(46); self.go_btn.setMinimumWidth(200)
         self.fix_btn = btn("  Tout corriger", "check", "Primary", slot=self.fix_all)
         self.fix_btn.setMinimumHeight(46); self.fix_btn.hide()
-        self.stop_btn = btn("Arrêter", "stop", "Danger", slot=lambda: self.worker.cancel()); self.stop_btn.hide()
+        self.stop_btn = btn("Arrêter", "stop", "Danger", slot=self._stop); self.stop_btn.hide()
         bl.addWidget(self.go_btn); bl.addWidget(self.fix_btn); bl.addWidget(self.stop_btn); bl.addStretch()
         v.addLayout(bl); v.addStretch()
         h.addLayout(v, 1)
@@ -91,7 +93,8 @@ class PcScanPage(Page):
         hh = QHBoxLayout(); hh.addWidget(label("Problèmes détectés", "Section")); hh.addStretch()
         self.res_info = label("", muted=True); hh.addWidget(self.res_info)
         res.lay.addLayout(hh)
-        self.table = Table(["", "Catégorie", "Problème", "Détail", "Action"], stretch_col=3)
+        self.table = Table(["", "Catégorie", "Problème", "Détail", "Action"], stretch_col=3,
+                           hint="Cliquez sur « Analyser mon PC » : les problèmes trouvés s'afficheront ici.")
         self.table.setColumnWidth(0, 34)
         hh.addWidget(SelectAll(self.table))
         res.lay.addWidget(self.table)
@@ -101,31 +104,53 @@ class PcScanPage(Page):
     def _show_last(self):
         ps = self.app.settings["pcscan"]
         if ps.get("last"):
+            self.title.setText("Analysez votre PC de temps en temps")
             self.sub.setText(f"Dernière analyse : {fmt_date(ps['last'])} · {ps['problems']} problème(s). Relancez pour un état à jour.")
         self.ring.set(0, "?", "non analysé", C["muted"])
 
     # ---------- analyse ----------
     def start(self):
         self.app.go("pcscan")
-        if self.worker and self.worker.isRunning():
+        if self.stop_btn.isVisibleTo(self) or self._fw and self._fw.isRunning():       # analyse ou corrections en cours
             return
-        self.table.setRowCount(0)
+        self.table.setRowCount(0); self.res_info.setText(""); self.table.hint.setText("Analyse en cours…")
         self.go_btn.hide(); self.fix_btn.hide(); self.stop_btn.show()
         self.title.setText("Analyse en cours…")
         for n, d in self.cards.values():
             n.setText("…"); d.setText("")
         self.ring.set(0, "", "", C["accent"], busy=True)
-        self.worker = PcScanWorker(self.app)
-        self.worker.step.connect(lambda s, i, n: (self.sub.setText(f"Étape {min(i + 1, n)}/{n} : {s}"),
-                                                  self.ring.set(i / n, f"{int(100 * i / n)} %", s, C["accent"], busy=i < n)))
-        self.worker.done.connect(self._done)
-        self.worker.start()
+        w = self.worker = PcScanWorker(self.app)
+
+        def step(s, i, n):
+            if self.worker is w:
+                self.sub.setText(f"Étape {min(i + 1, n)}/{n} : {s}")
+                self.ring.set(i / n, f"{int(100 * i / n)} %", s, C["accent"], busy=i < n)
+        w.step.connect(step)
+        w.done.connect(lambda r: self._done(r) if self.worker is w else None)
+        w.start()
+
+    def _stop(self):
+        """Réponse immédiate : l'étape en cours (PowerShell, winget…) peut mettre une minute à se terminer, sans gêner."""
+        w, self.worker = self.worker, None
+        if w:
+            w.cancel()
+        self._done(None)
+
+    def _failed(self, title, text):
+        self.title.setText(title); self.sub.setText(text); self.table.hint.setText("")
+        self.ring.set(0, "?", "non analysé", C["muted"])
+        for n, d in self.cards.values():
+            n.setText("—"); n.setStyleSheet(""); d.setText("")
 
     def _done(self, problems):
         self.stop_btn.hide(); self.go_btn.show(); self.go_btn.setText("  Analyser à nouveau")
+        if problems is None:
+            self._failed("Analyse arrêtée", "Relancez-la quand vous voulez : rien n'a été modifié."); return
         if isinstance(problems, Exception):
-            self.title.setText("L'analyse a échoué"); self.sub.setText(str(problems)); return
+            self._failed("L'analyse a échoué", str(problems)); return
+        self.app.threats.add([t for p in problems if p["fix"] == "threats" for t in p["data"]])
         self.problems = problems
+        self.table.hint.setText("Aucun problème : rien à corriger.")
         n = len(problems)
         bad = sum(p["severity"] == "bad" for p in problems)
         col = C["ok"] if n == 0 else C["bad"] if bad else C["warn"]
@@ -163,17 +188,15 @@ class PcScanPage(Page):
         p = self.table.item(row, 0).data(Qt.UserRole)
         if p["auto"]:
             self._run_fixes([(row, p)])
-        elif p["fix"] == "realtime":
-            self.app.set_realtime(True)
+        elif p["fix"] == "review_threats":
+            self.app.pages["scan"].show_results("Éléments suspects", p["data"])
+        elif p["fix"] == "logs":
+            winsys.open_folder(data_dir("journaux"))
         else:
-            target = NAV_FOR.get(p["fix"])
-            if p["fix"] == "audit":
-                self.app.go("tools"); self.app.pages["tools"].tabs.setCurrentIndex(0)
-            elif p["fix"] in ("startup", "sleep", "health"):
-                self.app.go("performance")
-                self.app.pages["performance"].tabs.setCurrentIndex({"startup": 0, "sleep": 1, "health": 3}[p["fix"]])
-            elif target:
-                self.app.go(target)
+            page, tab = WHERE[p["fix"]]
+            if tab is not None:
+                self.app.pages[page].tabs.setCurrentIndex(tab)
+            self.app.go(page)
 
     def fix_all(self):
         rows = [(r, d) for r, d in self.table.all_data()        # uniquement les lignes cochées
@@ -183,8 +206,12 @@ class PcScanPage(Page):
         else:
             info(self, "Correction", "Cochez au moins un problème à corriger.")
 
+    def _busy(self, on):
+        for w in (self.fix_btn, self.go_btn, self.table):
+            w.setEnabled(not on)
+
     def _run_fixes(self, rows):
-        self.fix_btn.setEnabled(False); self.go_btn.setEnabled(False)
+        self._busy(True)
 
         def work(progress):
             out = []
@@ -203,7 +230,7 @@ class PcScanPage(Page):
         self._fw.start()
 
     def _fixed(self, res):
-        self.fix_btn.setEnabled(True); self.go_btn.setEnabled(True)
+        self._busy(False)
         if isinstance(res, Exception):
             info(self, "Correction", str(res)); return
         for r, msg in res:
@@ -233,5 +260,5 @@ class PcScanPage(Page):
         self.title.setText("Corrections appliquées" + (f" · {left} problème(s) demandent votre choix" if left else ""))
         self.sub.setText("Relancez l'analyse pour vérifier le résultat.")
         self.ring.set(1, str(left), "restant(s)", C["ok"] if not left else C["warn"])
-        self.app.pending_threats = 0
+        self.app.settings["pcscan"] = {**self.app.settings["pcscan"], "problems": left}
         self.app.refresh_all()

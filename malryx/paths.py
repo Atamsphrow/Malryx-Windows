@@ -5,6 +5,12 @@ import sys
 from pathlib import Path
 
 APP_NAME = "Malryx"
+
+
+class Stopped(BaseException):
+    """L'utilisateur a annulé, ou Malryx se ferme. Pas une Exception : aucune étape ne doit la prendre pour une panne et continuer."""
+
+
 def _read_version():
     """Source unique : le fichier VERSION à la racine (embarqué dans l'exe)."""
     import sys as _s
@@ -179,7 +185,7 @@ def _cvd_version(p):
         return 0
 
 
-def _manifest_date(d):
+def manifest_date(d):
     import json
     try:
         return json.loads((Path(d) / "manifest.json").read_text(encoding="utf-8")).get("generated", "")
@@ -211,7 +217,7 @@ def install_vendor(progress=lambda m: None):
                 else:
                     progress(f"{f.name} verrouillé : nouvelle tentative au prochain démarrage")
     emb_sig, sig = resource("signatures"), data_dir("signatures")
-    if emb_sig.exists() and _manifest_date(emb_sig) > _manifest_date(sig):
+    if emb_sig.exists() and manifest_date(emb_sig) > manifest_date(sig):
         progress("Installation de la base de signatures Malryx…")
         failed = 0
         for f in emb_sig.rglob("*"):
@@ -220,7 +226,18 @@ def install_vendor(progress=lambda m: None):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 failed += not _copy(f, target)
         if not failed:   # le manifeste en dernier : s'il manque un fichier, on recommencera au prochain démarrage
+            keep_only(sig / "yara", {sig / f.relative_to(emb_sig) for f in (emb_sig / "yara").rglob("*")})
             _copy(emb_sig / "manifest.json", sig / "manifest.json")
+
+
+def keep_only(folder, keep):
+    """Supprime de `folder` les règles qui ne font plus partie de la version installée (chargées, elles comptaient double)."""
+    for p in sorted(Path(folder).rglob("*"), reverse=True) if keep else ():
+        if p not in keep:
+            try:
+                p.rmdir() if p.is_dir() else p.unlink()
+            except OSError:         # dossier encore utile, fichier ouvert : sans gravité
+                pass
 
 
 def _forget_old_clam_location(progress=lambda m: None):
@@ -264,6 +281,25 @@ def _norm(p):
         return os.path.normcase(os.path.realpath(str(p)))
     except (OSError, ValueError):
         return os.path.normcase(str(p))
+
+
+_OWN = None
+
+
+def in_own_dir(path):
+    """Vrai pour les dossiers de Malryx lui-même (données, ClamAV, fichiers du programme) : la quarantaine et les
+    signatures y déclencheraient de fausses alertes. Comparaison sur les vrais dossiers : un dossier quelconque nommé
+    « malryx » n'est pas épargné."""
+    global _OWN
+    if _OWN is None:
+        dirs = {_norm(data_dir()), _norm(clam_home()), os.path.normcase(str(data_dir())), os.path.normcase(str(clam_home()))}
+        if FROZEN:
+            dirs |= {_norm(resource()), os.path.normcase(str(resource()))}
+        else:
+            dirs |= {_norm(resource(d)) for d in ("signatures", "vendor", "rules")}
+        _OWN = frozenset(dirs), tuple(d + os.sep for d in dirs)
+    p = os.path.normcase(str(path))
+    return p in _OWN[0] or p.startswith(_OWN[1])
 
 
 def is_own_executable(path):

@@ -302,28 +302,34 @@ def _blocked(p):
 
 
 def restore_startup(p, rep):
-    """Rend à Windows les éléments de démarrage désactivés par l'utilisateur, dans l'état « Désactivé »."""
+    """Rend à Windows les éléments de démarrage désactivés par l'utilisateur, dans l'état « Désactivé ». Seuls Run et les
+    dossiers Démarrage connaissent cet état : ce qui était lancé une seule fois (RunOnce) ou imposé n'est pas rendu."""
     import winreg
-    from .winsys import _exe_from_command
+    from .winsys import RUN_KEYS, _exe_from_command, startup_folder
     bad = _blocked(p)
-    for hive in ("HKCU", "HKLM"):
-        root, pre = (p.root, p.prefix) if hive == "HKCU" else (winreg.HKEY_LOCAL_MACHINE, "")
-        for name, (cmd, _) in _values(p.root, p.key(rf"Software\Malryx\DisabledAutoruns\{hive}")).items():
-            exe = (_exe_from_command(str(cmd)) or "").lower()
-            if name == "Malryx" or name.lower() in bad or exe in bad or _get(root, pre + RUN, name) is not None:
-                continue
-            _set(root, pre + APPROVED + r"\Run", name, DISABLED, winreg.REG_BINARY)      # désactivé AVANT d'exister
-            _set(root, pre + RUN, name, cmd, winreg.REG_SZ)
+
+    def give_back(name, root, approved, put):
+        try:
+            _set(root, approved, name, DISABLED, winreg.REG_BINARY)      # désactivé AVANT d'exister
+            put()
             rep.ok(f"démarrage : « {name} » rendu à Windows (désactivé)")
+        except OSError as e:                # par exemple HKLM sans droits administrateur : on continue avec les autres
+            rep.errors.append(f"démarrage : « {name} » non rendu à Windows ({e.strerror or e})")
+
+    for hive, key, store, approved in RUN_KEYS:
+        root, pre = (p.root, p.prefix) if hive == "HKCU" else (winreg.HKEY_LOCAL_MACHINE, "")
+        saved = _values(p.root, p.key(rf"Software\Malryx\DisabledAutoruns\{hive}\{store}".rstrip("\\")))
+        for name, (cmd, kind) in saved.items() if approved else ():
+            exe = (_exe_from_command(cmd) or "").lower()
+            if name != "Malryx" and name.lower() not in bad and exe not in bad and _get(root, pre + key, name) is None:
+                give_back(name, root, pre + APPROVED + "\\" + approved, lambda: _set(root, pre + key, name, cmd, kind))
     folder = p.data / "demarrage_desactive"
     startup = p.roaming / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
-    for f in list(folder.iterdir()) if folder.is_dir() else []:
-        if f.name.lower() in bad or (startup / f.name).exists():
-            continue
-        startup.mkdir(parents=True, exist_ok=True)
-        _set(p.root, p.key(APPROVED + r"\StartupFolder"), f.name, DISABLED, winreg.REG_BINARY)
-        shutil.move(str(f), str(startup / f.name))
-        rep.ok(f"démarrage : « {f.stem} » rendu à Windows (désactivé)")
+    for src, dst, root, pre in ((folder, startup, p.root, p.prefix), (folder / "tous", startup_folder(True), winreg.HKEY_LOCAL_MACHINE, "")):
+        for f in [f for f in src.iterdir() if f.is_file()] if src.is_dir() else []:
+            if f.name.lower() not in bad and not (dst / f.name).exists():
+                dst.mkdir(parents=True, exist_ok=True)
+                give_back(f.name, root, pre + APPROVED + r"\StartupFolder", lambda: shutil.move(str(f), str(dst / f.name)))
 
 
 def restore_privacy(p, rep):
@@ -333,6 +339,8 @@ def restore_privacy(p, rep):
     if not f.exists():
         return
     saved = json.loads(f.read_text(encoding="utf-8"))
+    if not isinstance(saved, dict):
+        return
     from .privacy import TWEAKS
     for tid, _, _, hive, key, name, private, _ in TWEAKS:
         if tid not in saved:
@@ -367,11 +375,10 @@ def clean_registry(p, rep):
 
 def clean_files(p, rep):
     from .ransomware import CANARY_NAMES
-    for d in ("Documents", "Desktop", "Pictures", "Downloads"):
-        for n in CANARY_NAMES:
-            _delete(p.home / d / n, rep)
-    for f in (p.home / "Desktop").glob("Malryx-diagnostic-*.txt"):
-        _delete(f, rep)
+    from .winsys import user_dirs
+    for d in user_dirs(home=p.home, root=p.root, prefix=p.prefix):       # y compris un Bureau déplacé dans OneDrive
+        for f in [d / n for n in CANARY_NAMES] + list(d.glob("Malryx-diagnostic-*.txt")):
+            _delete(f, rep)
     for pattern in ("malryx_*", "am_android_*"):
         for f in p.temp.glob(pattern):
             _delete(f, rep)

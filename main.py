@@ -14,6 +14,12 @@ import os
 import sys
 
 
+def scan_paths(paths):
+    """Chemins de --scan, complets. Clic droit sur un lecteur : Windows envoie « "C:\\" », dont la dernière barre protège le
+    guillemet ; Malryx reçoit donc « C:" »."""
+    return [os.path.abspath(p[:-1] + "\\" if p.endswith('"') else p) for p in paths] if paths else paths
+
+
 def main():
     # 0. Désinstallation : avant le journal, qui recréerait le dossier de données que l'on vient de supprimer.
     if "--uninstall-cleanup" in sys.argv[1:]:
@@ -38,6 +44,7 @@ def main():
     p.add_argument("--seconds", type=int, default=180)
     p.add_argument("--require-clamav", action="store_true")
     args, _ = p.parse_known_args()
+    args.scan = scan_paths(args.scan)
     if args.selftest:
         os.environ["MALRYX_SELFTEST"] = "1"
 

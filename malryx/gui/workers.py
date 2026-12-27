@@ -1,6 +1,7 @@
 """Tâches en arrière-plan (QThread) : l'interface ne se fige jamais."""
+import inspect
 import os
-import tempfile
+import sys
 import threading
 import time
 from concurrent.futures import ALL_COMPLETED, FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -9,8 +10,10 @@ from pathlib import Path
 
 from PySide6.QtCore import QThread, QTimer, Signal
 
-from .. import winsys
-from ..engine import MALWARE, PERSONAL_DIRS, SUSPECT, is_interesting, is_noisy
+from .. import crashlog, known, winsys
+from ..engine import ERROR, MALWARE, OK, SUSPECT, is_interesting, is_noisy, is_personal, registry_result
+from ..paths import Stopped, in_own_dir
+from ..settings import when
 
 
 STAGES = {
@@ -38,6 +41,15 @@ class Worker(QThread):
         QTimer.singleShot(0, lambda: _ALIVE.discard(self))
 
 
+def stop_all(timeout=3):
+    """Fermeture de Malryx : chaque fil est prié de s'arrêter, et a un peu de temps pour le faire."""
+    for w in list(_ALIVE):
+        if hasattr(w, "cancel"):
+            w.cancel()
+    end = time.monotonic() + timeout
+    return all([w.wait(max(0, int(1000 * (end - time.monotonic())))) for w in list(_ALIVE)])
+
+
 def busy(worker, again):
     """Chargement déjà en cours ? Si oui, `again` sera appelé une seule fois à la fin, au lieu d'empiler les chargements."""
     if worker is None or not worker.isRunning():
@@ -46,6 +58,10 @@ def busy(worker, again):
         worker.again = again
         worker.finished.connect(lambda: QTimer.singleShot(0, again))
     return True
+
+
+THREADS = max(2, min(8, os.cpu_count() or 4))      # un fichier par cœur : au-delà, les moteurs se gênent (mesuré)
+ENGINES_WAIT = 300          # secondes d'attente au plus pour que ClamAV et YARA finissent de charger
 
 
 class ScanWorker(Worker):
@@ -60,15 +76,23 @@ class ScanWorker(Worker):
         self.clamav = clamav
         self._cancel = False
         self._resume = threading.Event(); self._resume.set()
+        self._idle = 0.0                        # durée des pauses
         self.results = []
-        self.counts = {"done": 0, "bad": 0, "sus": 0}
+        self.counts = {"done": 0, "bad": 0, "sus": 0, "unread": 0, "known": 0}
         self.stage_names = STAGES[mode]
+        self.errors, self.notes = [], []        # étapes en panne ; remarques utiles à l'utilisateur
+        self.seen_global, self.unread = set(), set()        # fichiers analysés ; parmi eux, ceux qui n'ont pas pu être lus
+        self.total = 0          # 0 : encore inconnu
+        self._shown = 0.0
+        self.known = None
 
     def cancel(self):
         self._cancel = True
-        self._resume.set()
+        if not self._resume.is_set():
+            self.pause(False)
 
     def pause(self, p):
+        self._idle += -time.time() if p else time.time()
         self._resume.clear() if p else self._resume.set()
 
     def cancelled(self):
@@ -80,14 +104,18 @@ class ScanWorker(Worker):
             self.counts["bad"] += 1
         elif r["verdict"] == SUSPECT:
             self.counts["sus"] += 1
+        elif r["verdict"] == ERROR:
+            self.counts["unread"] += 1
+            self.unread.add(os.path.normcase(r["path"]))
+        self.counts["known"] += bool(r.get("known"))
         if r["verdict"] in (MALWARE, SUSPECT):
             self.results.append(r)
             self.found.emit(r)
 
-    def _scan_many(self, items, total_hint=0):
-        """items : itérable de (chemin, raison). Analyse parallèle sur 4 fils."""
-        pending, seen, n = set(), set(), 0
-        with ThreadPoolExecutor(max_workers=4) as ex:
+    def _scan_many(self, items):
+        """items : itérable de (chemin, raison). Analyse sur plusieurs fils."""
+        pending = set()
+        with ThreadPoolExecutor(max_workers=THREADS) as ex:
             def drain(block):
                 nonlocal pending
                 if not pending:
@@ -98,16 +126,18 @@ class ScanWorker(Worker):
                         continue
                     r = f.result()
                     self._record(r)
-                    if self.counts["done"] % 5 == 0:
-                        self.progress.emit(self.counts["done"], max(self.total, self.counts["done"]), r["path"])
+                    now = time.monotonic()
+                    if now - self._shown >= 0.1:            # dix fois par seconde suffisent : l'affichage ne ralentit pas l'analyse
+                        self._shown = now
+                        self.progress.emit(self.counts["done"], self.total and max(self.total, self.counts["done"]), r["path"])
             for path, extra in items:
                 if self._cancel:
                     break
                 self._resume.wait()
                 key = os.path.normcase(path)
-                if key in seen or key in self.seen_global:
+                if key in self.seen_global or self.settings.is_excluded(path):
                     continue
-                seen.add(key); self.seen_global.add(key)
+                self.seen_global.add(key)
                 pending.add(ex.submit(self._scan_one, path, extra))
                 if len(pending) >= 16:
                     drain(False)
@@ -118,118 +148,173 @@ class ScanWorker(Worker):
                 drain(True)
 
     def _scan_one(self, path, extra):
-        r = self.engine.scan_file(path)
+        """Ne lève jamais d'exception : un seul fichier ne doit pas arrêter toute l'analyse."""
+        try:
+            stamp = winsys.stamp(path) if self.known else None
+            if stamp and self.known.has(path, stamp):
+                return {"path": path, "verdict": OK, "reasons": [], "known": True}
+            r = self.engine.scan_file(path, fresh=True)
+            if stamp and self.engine.surely_clean(r):
+                self.known.add(path, stamp)
+        except Exception as e:
+            return {"path": str(path), "verdict": ERROR, "sha256": None, "reasons": [f"{type(e).__name__}: {e}"]}
         if extra:
             r["reasons"].append(extra)
         return r
 
-    def _files(self, roots):
-        for root in roots:
-            root = Path(root)
-            if root.is_file():
-                yield str(root), None
-                continue
-            for dirpath, dirs, files in os.walk(root):
-                if self._cancel:
-                    return
-                low = dirpath.lower()
-                if self.engine.is_excluded(dirpath) or "\\malryx" in low or "/malryx" in low \
-                        or low.endswith(("\\$recycle.bin", "\\system volume information")):
-                    dirs[:] = []
-                    continue
-                quick = self.mode == "rapide" and not any(d in low + "\\" for d in PERSONAL_DIRS)
-                if quick and is_noisy(low + "\\"):
-                    dirs[:] = []
-                    continue
-                for fn in files:
-                    p = os.path.join(dirpath, fn)
-                    if quick and not is_interesting(p):
-                        continue
-                    yield p, None
+    def _wait_engines(self):
+        """Lancée juste après l'ouverture de Malryx, l'analyse attend ses moteurs : sans eux, « Aucune menace » serait trompeur."""
+        t0 = time.time()
+        while True:
+            late = [] if self.engine.rules_ready.is_set() else ["les règles YARA"]
+            if self.engine.clam_expected() and self.clamav.state == "chargement":
+                late.append("ClamAV")
+            if self._cancel:
+                raise Stopped
+            waited = int(time.time() - t0)
+            if not late or waited >= ENGINES_WAIT:
+                break
+            self.progress.emit(self.counts["done"], 0, f"Chargement des moteurs : {' et '.join(late)} ({waited} s)…")
+            time.sleep(0.25)
+        if late:
+            self.notes.append(f"Chargement trop long ({' et '.join(late)}) : analyse faite avec les autres moteurs.")
+        elif self.engine.clam_expected() and not self.clamav.ready:
+            self.notes.append("ClamAV n'est pas actif : analyse faite avec les autres moteurs (Réglages → Tester ClamAV).")
 
-    def _count(self, roots):
-        if self.mode != "rapide":
-            return winsys.count_files(roots, self.cancelled)
-        n = 0
-        for root in roots:
-            for dirpath, dirs, files in os.walk(root):
-                if self._cancel:
-                    return n
-                low = dirpath.lower()
-                if not any(d in low + "\\" for d in PERSONAL_DIRS):
-                    if is_noisy(low + "\\"):
-                        dirs[:] = []
-                        continue
-                    n += sum(1 for f in files if is_interesting(f, check_header=False))
-                else:
-                    n += len(files)
-        return n
+    def _update(self):
+        """Première étape : signatures à jour (au plus une fois par jour, seulement si une connexion est autorisée)."""
+        self.progress.emit(0, 0, "Vérification des signatures…")
+        self.engine.reload()
+        last = when(self.settings["stats"].get("last_update"))
+        if not (self.clamav and self.settings["update_auto"]) or self.settings["offline"] \
+                or last and (datetime.now() - last).total_seconds() <= 86400:
+            return
+        from .. import sigupdate
+
+        def tell(m):
+            if self._cancel:
+                raise Stopped
+            self.progress.emit(0, 0, m)
+        try:
+            ok, _ = sigupdate.update_all(self.clamav, self.settings, progress=tell)
+        except Exception:
+            ok = False
+        if not ok:
+            self.notes.append("Les signatures n'ont pas pu être mises à jour.")
+            return
+        self.settings.data["stats"]["last_update"] = datetime.now().isoformat(timespec="minutes")
+        if self.settings["clamav"] and self.clamav.has_db():
+            self.clamav.reload_or_start()
+        self.engine.reload()
+
+    def _folders(self, roots, stop):
+        """(filtrer, fichiers) de chaque dossier à analyser. filtrer : analyse rapide, hors des dossiers personnels ; seuls les
+        programmes, scripts et archives y comptent, et les caches sont sautés."""
+        for here, dirs, files in winsys.walk(roots, stop):
+            low = here.lower().rstrip(os.sep) + os.sep
+            only_code = self.mode == "rapide" and not is_personal(low)
+            if low.endswith(("\\$recycle.bin\\", "\\system volume information\\")) or only_code and is_noisy(low) \
+                    or in_own_dir(here) or self.settings.is_excluded(here):
+                dirs.clear()
+            else:
+                yield only_code, files
+
+    def _files(self, roots):
+        yield from ((str(r), None) for r in roots if os.path.isfile(r))
+        for only_code, files in self._folders([r for r in roots if os.path.isdir(r)], self.cancelled):
+            for f in files:
+                if not only_code or is_interesting(f):
+                    yield f.path, None
+
+    def _count(self, roots, base, stop):
+        """Total à analyser, compté pendant que l'analyse avance déjà : elle n'attend pas un second parcours du disque."""
+        n = sum(1 for r in roots if os.path.isfile(r))
+        for only_code, files in self._folders([r for r in roots if os.path.isdir(r)], stop):
+            n += sum(is_interesting(f, check_header=False) for f in files) if only_code else len(files)
+        if not stop():
+            self.total = base + n
+
+    # ---------- étapes ----------
+    def _stage(self, name, roots):
+        if name.startswith("Mise à jour"):
+            self._update()
+            self._wait_engines()
+        elif name.startswith("Analyse de la mémoire"):
+            procs = winsys.running_executables()
+            self.total = len(procs)
+            self._scan_many((exe, f"processus actif (PID {', '.join(map(str, pids[:3]))})") for exe, pids in procs.items())
+        elif name.startswith("Éléments de démarrage"):
+            self.progress.emit(self.counts["done"], 0, "Lecture des éléments de démarrage et des tâches planifiées…")
+            items = [it for it in winsys.all_startup_items() if it.get("exe") and Path(it["exe"]).is_file()]
+            self.total = self.counts["done"] + len(items)
+            self._scan_many((it["exe"], f"{it['source']} : {it['name']}") for it in items)
+        elif name.startswith("Analyse du registre"):
+            self.progress.emit(self.counts["done"], 0, "Recherche de détournements (Winlogon, IFEO, AppInit)…")
+            for r in map(registry_result, winsys.registry_findings()):
+                if not self.settings.is_excluded(r["path"]):
+                    self._record(r)
+        elif name.startswith("Système de fichiers"):
+            if self.mode == "personnalisée":
+                self._wait_engines()
+            self.total, over = 0, threading.Event()
+            threading.Thread(target=self._count, args=(roots, self.counts["done"], lambda: self._cancel or over.is_set()),
+                             daemon=True, name="scan-count").start()
+            fp = None
+            if self.mode == "rapide" and self.settings["remember_clean"]:
+                fp = self.engine.fingerprint()
+                self.known = known.KnownFiles(fp)
+            try:
+                self._scan_many(self._files(roots))
+            finally:
+                over.set()
+                if self.known and self.engine.fingerprint() == fp:      # signatures changées en cours de route : rien n'est retenu
+                    self.known.save(complete=not self._cancel)
+                self.known = None
+        elif name.startswith("Analyse heuristique"):
+            self.progress.emit(self.counts["done"], self.counts["done"], "Corrélation des résultats…")
+            time.sleep(0.3)
 
     def run(self):
+        """Quoi qu'il arrive, `done` est émis : l'écran ne reste jamais bloqué sur « Analyse en cours… »."""
         t0 = time.time()
-        self.seen_global = set()
-        self.total = 0
-        roots = (winsys.risky_dirs() if self.mode == "rapide" else
-                 winsys.full_scan_dirs() if self.mode == "complète" else [Path(p) for p in self.paths])
-        for i, name in enumerate(self.stage_names):
-            if self._cancel:
-                break
-            self.stage.emit(i, "running")
-            if name.startswith("Mise à jour"):
-                self.progress.emit(0, 0, "Vérification des signatures…")
-                self.engine.reload()
-                if self.clamav and self.settings["update_auto"]:
-                    last = self.settings["stats"].get("last_update")
-                    if not last or time.time() - datetime.fromisoformat(last).timestamp() > 86400:
-                        from .. import sigupdate
-                        try:
-                            ok, _ = sigupdate.update_all(self.clamav, self.settings,
-                                                         progress=lambda m: self.progress.emit(0, 0, m))
-                            if ok:
-                                self.settings.data["stats"]["last_update"] = datetime.now().isoformat(timespec="minutes")
-                                if self.settings["clamav"] and self.clamav.has_db():
-                                    self.clamav.reload_or_start()
-                                self.engine.reload(background=False)
-                        except Exception:
-                            pass
-            elif name.startswith("Analyse de la mémoire"):
-                procs = winsys.running_executables()
-                self.total = len(procs)
-                self._scan_many((exe, f"processus actif (PID {', '.join(map(str, pids[:3]))})")
-                                for exe, pids in procs.items())
-            elif name.startswith("Éléments de démarrage"):
-                self.progress.emit(self.counts["done"], 0, "Lecture des éléments de démarrage et des tâches planifiées…")
-                items = [it for it in winsys.all_startup_items() if it.get("exe") and Path(it["exe"]).exists()]
-                self.total = self.counts["done"] + len(items)
-                self._scan_many((it["exe"], f"{it['source']} : {it['name']}") for it in items)
-            elif name.startswith("Analyse du registre"):
-                self.progress.emit(self.counts["done"], 0, "Recherche de détournements (Winlogon, IFEO, AppInit)…")
-                for f in winsys.registry_findings():
-                    path = f"{f['hive']}\\{f['key']}\\{f['value']}"
-                    verdict = MALWARE if f.get("severity") == "élevé" or f["value"] in ("Shell", "Userinit") else SUSPECT
-                    r = {"path": path, "verdict": verdict, "threat": "Détournement du registre", "sha256": None,
-                         "score": 60, "reasons": [f["reason"]], "registry": f, "time": datetime.now().isoformat()}
-                    self._record(r)
-            elif name.startswith("Système de fichiers"):
-                self.progress.emit(self.counts["done"], 0, "Comptage des fichiers…")
-                self.total = self.counts["done"] + sum(1 for r in roots if Path(r).is_file()) + \
-                    self._count([r for r in roots if Path(r).is_dir()])
-                self._scan_many(self._files(roots))
-            elif name.startswith("Analyse heuristique"):
-                self.progress.emit(self.counts["done"], self.counts["done"], "Corrélation des résultats…")
-                time.sleep(0.3)
-            self.stage.emit(i, "done")
-        n = self.counts["done"]
-        self.progress.emit(n, max(n, 1), "")
-        st = self.settings.data["stats"]
-        st["scanned"] += n
-        st["threats"] += self.counts["bad"]
-        if not self._cancel:
-            st["last_scan"] = datetime.now().isoformat(timespec="minutes")
-            st["last_scan_type"] = self.mode
-        self.settings.save()
-        self.done.emit({"count": n, "malware": self.counts["bad"], "suspect": self.counts["sus"],
-                        "seconds": time.time() - t0, "cancelled": self._cancel, "mode": self.mode})
+        try:
+            roots = (winsys.risky_dirs() if self.mode == "rapide" else
+                     winsys.full_scan_dirs() if self.mode == "complète" else [Path(p) for p in self.paths])
+            for i, name in enumerate(self.stage_names):
+                if self._cancel:
+                    break
+                if self.clamav:
+                    self.clamav.discreet(True)      # à chaque étape : ClamAV a pu redémarrer entre-temps
+                self.stage.emit(i, "running")
+                try:
+                    self._stage(name, roots)
+                except Stopped:
+                    break
+                except Exception as e:      # une étape en panne n'empêche pas les suivantes, mais l'utilisateur le saura
+                    self.errors.append(f"{name} : {type(e).__name__}: {e}")
+                    crashlog.write_report(*sys.exc_info(), context=f"Analyse, étape « {name} »")
+                self.stage.emit(i, "done")
+        except Exception as e:
+            self.errors.append(f"{type(e).__name__}: {e}")
+            crashlog.write_report(*sys.exc_info(), context="Analyse")
+        finally:
+            if self.clamav:
+                self.clamav.discreet(False)
+            n = self.counts["done"]
+            self.progress.emit(n, max(n, 1), "")
+            st = self.settings.data["stats"]
+            st["scanned"] += n
+            if not self._cancel:
+                st["last_scan"] = datetime.now().isoformat(timespec="minutes")
+                st["last_scan_type"] = self.mode
+            try:
+                self.settings.save()
+            except OSError:
+                pass
+            self.done.emit({"count": n, "malware": self.counts["bad"], "suspect": self.counts["sus"],
+                            "unread": self.counts["unread"], "known": self.counts["known"], "errors": self.errors,
+                            "notes": self.notes, "seconds": max(0, time.time() - t0 - max(0, self._idle)), "cancelled": self._cancel,
+                            "mode": self.mode})
 
 
 class AndroidScanWorker(Worker):
@@ -247,36 +332,23 @@ class AndroidScanWorker(Worker):
         self._cancel = True
 
     def run(self):
-        from ..android import scan_app, scan_storage
+        from ..android import scan_device
         t0 = time.time()
-        results = []
+
+        def found(r):
+            if "package" not in r:
+                r["package"] = "📁 " + r["path"]
+            self.found.emit(r)
         try:
             self.progress.emit(0, 0, "Lecture de la liste des applications…")
-            pkgs = self.adb.packages(self.serial, self.include_system)
-            acc = self.adb.accessibility_services(self.serial)
-            with tempfile.TemporaryDirectory(prefix="malryx_") as tmp:
-                for i, p in enumerate(pkgs):
-                    if self._cancel:
-                        break
-                    self.progress.emit(i, len(pkgs), p["name"])
-                    r = scan_app(self.adb, self.engine, self.serial, p, tmp, acc)
-                    results.append(r)
-                    self.found.emit(r)
-                if self.storage and not self._cancel:
-                    self.progress.emit(len(pkgs), len(pkgs), "Analyse du stockage (Download, Documents)…")
-                    for r in scan_storage(self.adb, self.engine, self.serial, tmp, cancel=lambda: self._cancel):
-                        r["package"] = "📁 " + r["path"]
-                        results.append(r)
-                        self.found.emit(r)
+            results, failed = scan_device(self.adb, self.engine, self.serial, self.include_system, self.storage, found,
+                                          lambda: self._cancel, self.progress.emit)
         except Exception as e:
             self.done.emit({"error": str(e)})
             return
-        bad = sum(r["verdict"] == MALWARE for r in results)
-        self.engine.settings.data["stats"]["threats"] += bad
-        self.engine.settings.data["stats"]["scanned"] += len(results)
-        self.engine.settings.save()
-        self.done.emit({"count": len(results), "malware": bad,
-                        "suspect": sum(r["verdict"] == SUSPECT for r in results),
+        self.engine.settings.bump("scanned", len(results))
+        self.done.emit({"count": len(results), "malware": sum(r["verdict"] == MALWARE for r in results),
+                        "suspect": sum(r["verdict"] == SUSPECT for r in results), "failed": failed,
                         "seconds": time.time() - t0, "cancelled": self._cancel})
 
 
@@ -297,7 +369,8 @@ class FuncWorker(Worker):
 
 
 class TaskWorker(Worker):
-    """Fonction longue avec messages de progression : fn(*args, progress=callback)."""
+    """Fonction longue avec messages de progression : fn(*args, progress=callback). Après cancel(), elle s'arrête au message
+    suivant et rien n'est renvoyé ; si elle accepte `cancel`, elle rend d'elle-même ce qu'elle a déjà trouvé."""
     progress = Signal(str)
     result = Signal(object)
 
@@ -305,6 +378,9 @@ class TaskWorker(Worker):
         super().__init__(parent)
         self.fn, self.args, self.kw = fn, args, kw
         self._cancel = False
+        self._soft = "cancel" in inspect.signature(fn).parameters
+        if self._soft:
+            self.kw["cancel"] = self.cancelled
 
     def cancel(self):
         self._cancel = True
@@ -312,9 +388,16 @@ class TaskWorker(Worker):
     def cancelled(self):
         return self._cancel
 
+    def _tell(self, msg):
+        if self._cancel and not self._soft:
+            raise Stopped
+        self.progress.emit(msg)
+
     def run(self):
         try:
-            self.result.emit(self.fn(*self.args, progress=self.progress.emit, **self.kw))
+            self.result.emit(self.fn(*self.args, progress=self._tell, **self.kw))
+        except Stopped:
+            pass
         except Exception as e:
             self.result.emit(e)
 

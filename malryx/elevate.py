@@ -67,7 +67,7 @@ def needs_admin(path, limit=500):
 def run(op, **data):
     """Exécute `op` en administrateur et attend la fin. Renvoie le code de sortie ; lève Cancelled si refusé.
     Bloquant : à appeler depuis un fil secondaire (FuncWorker / TaskWorker)."""
-    raw = json.dumps({"op": op, **data}, ensure_ascii=False).encode("utf-8")
+    raw = json.dumps({"op": op, **data}).encode("ascii")       # Windows accepte des noms de fichiers impossibles à écrire en UTF-8
     job = data_dir("elevation") / f"{secrets.token_hex(8)}.json"
     job.write_bytes(raw)
     args = f'--elevated "{job}" {hashlib.sha256(raw).hexdigest()}'
@@ -186,6 +186,12 @@ def perform(job):
                 _place(f["src"], f["dst"], f["sha256"])
             except (OSError, ValueError):
                 continue
+    elif op == "tweaks":
+        from . import privacy
+        privacy.put_tweaks(job["values"])
+    elif op == "web":
+        from . import webprotect
+        webprotect.write_hosts(job["domains"])
     else:
         return 2
     return 0

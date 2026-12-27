@@ -10,6 +10,8 @@ import struct
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
+import psutil
+
 from .paths import IS_WIN
 
 PORT = "\\MalryxPort"
@@ -44,14 +46,12 @@ class KernelClient:
 
     @staticmethod
     def driver_loaded():
-        """Le pilote MalryxFlt est-il chargé ? (fltmc exige les droits administrateur ; sans eux → False)."""
+        """Le pilote MalryxFlt est-il chargé ? (lisible sans droits administrateur, contrairement à fltmc)"""
         if not IS_WIN:
             return False
         try:
-            from .winsys import run_text
-            code, out = run_text(["fltmc", "filters"], timeout=15)
-            return code == 0 and "malryxflt" in out.lower()
-        except Exception:
+            return psutil.win_service_get("MalryxFlt").status() == "running"
+        except Exception:           # pilote non installé
             return False
 
     def connect(self):

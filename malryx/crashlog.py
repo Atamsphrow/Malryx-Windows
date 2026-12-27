@@ -140,6 +140,7 @@ def install():
             ctypes.windll.kernel32.SetErrorMode(0x0001 | 0x8000)   # SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX
         except Exception:
             pass
+    _purge_old()
     try:
         stream = _LogStream(log_dir() / "malryx-console.log")
         if sys.stdout is None:
@@ -150,17 +151,32 @@ def install():
         pass
     sys.excepthook = _excepthook
     threading.excepthook = _thread_hook
-    _purge_old()
 
 
 def _purge_old(keep=20):
-    try:
-        reports = sorted(log_dir().glob("plantage-*.txt"), reverse=True)
-        for p in reports[keep:]:
+    """Avant d'ouvrir le journal : Windows ne laisse pas raccourcir un fichier ouvert."""
+    for p in sorted(log_dir().glob("plantage-*.txt"), reverse=True)[keep:]:
+        try:
             p.unlink()
-        console = log_dir() / "malryx-console.log"
-        if console.exists() and console.stat().st_size > 5 * 1024 * 1024:
-            console.unlink()
+        except OSError:
+            pass
+    for name, limit in (("journaux/malryx-console.log", 2), ("malryx.log", 4), ("historique.jsonl", 8)):
+        trim(data_dir() / name, limit << 20)
+
+
+def trim(path, limit):
+    """Fichier qui grossit sans fin : au-delà de `limit` octets, seule la moitié la plus récente est gardée."""
+    try:
+        if os.path.getsize(path) <= limit:
+            return
+        with open(path, "rb") as f:
+            f.seek(-limit // 2, os.SEEK_END)
+            f.readline()                        # ligne coupée
+            tail = f.read()
+        tmp = f"{path}.tmp"
+        with open(tmp, "wb") as f:
+            f.write(tail)
+        os.replace(tmp, path)
     except OSError:
         pass
 

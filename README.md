@@ -8,22 +8,22 @@ Tout tient dans **un seul fichier `Malryx.exe`** : aucune installation, aucun lo
 | Module | Ce qu'il fait |
 |---|---|
 | **Tableau de bord** | État global (protégé / non protégé / menaces à traiter), cartes Analyse, Protection et Détections, moteurs, score de sécurité, activité récente |
-| **Analyse des menaces** | 6 étapes : mise à jour → mémoire (processus) → démarrage (registre Run, dossiers Startup, tâches planifiées) → registre (Winlogon, IFEO, AppInit_DLLs) → fichiers → heuristique |
-| **Analyse complète / personnalisée** | Tous les disques, ou des dossiers, fichiers et clés USB choisis. Glisser-déposer et clic droit « Analyser avec Malryx » dans l'Explorateur |
+| **Analyse rapide** | 6 étapes : mise à jour → mémoire (processus) → démarrage (registre Run, dossiers Startup, tâches planifiées) → registre (Winlogon, IFEO, AppInit_DLLs) → fichiers → heuristique. **Les fichiers déjà vérifiés et inchangés ne sont pas relus** (réglable) ; tout est relu après chaque mise à jour des signatures |
+| **Analyse complète / personnalisée** | Tous les disques, ou des dossiers, fichiers et clés USB choisis ; chaque fichier est relu. Glisser-déposer et clic droit « Analyser avec Malryx » dans l'Explorateur |
 | **Protection à l'exécution** | Chaque programme lancé est vérifié avant de pouvoir agir. Avec le pilote noyau, Windows refuse même sa création (voir `driver/`) |
 | **Anti-exploit (comportement)** | Bloque les attaques sans fichier : Office ou PDF qui lance PowerShell, commandes encodées, mshta/regsvr32/certutil détournés, suppression des sauvegardes, désactivation de Defender |
 | **Protection contre les malwares** | Tout fichier créé, téléchargé ou renommé est analysé instantanément. Le processus est arrêté et le fichier mis en quarantaine |
 | **Anti-ransomware** | Fichiers-appâts cachés et détection des chiffrements en rafale (entropie, extensions). Le programme fautif est **suspendu** et l'utilisateur choisit |
-| **Protection Web** | Bloque des milliers de domaines malveillants (URLhaus) via le fichier hosts, avec une liste personnalisable |
+| **Protection Web** | Bloque des milliers de domaines malveillants (URLhaus) via le fichier hosts ; sites à bloquer ou à débloquer au choix |
 | **Protection du démarrage** | Tout nouveau programme ajouté au démarrage est analysé et, s'il est malveillant, retiré |
 | **USB** | Surveillance et analyse automatique des clés dès leur branchement |
 | **Android (ADB)** | Infos de sécurité (root, correctif, sources inconnues), analyse des applis (permissions dangereuses, accessibilité, origine hors store, code `.dex` avec YARA), analyse du stockage, désinstallation |
 | **Analyser mon PC** | Une seule analyse (menaces, sécurité de Windows, fichiers inutiles, traces, télémétrie, logiciels obsolètes, démarrage, applis gourmandes, santé). Elle affiche « X problèmes » par catégorie avec « Tout corriger ». **Seuls les vrais problèmes sont comptés**, sans gonflage commercial |
 | **Nettoyage** | Fichiers inutiles (standard et approfondi : Windows.old, journaux, cache de distribution, vidages mémoire, composants obsolètes via DISM), **doublons** (comparaison du contenu, l'original le plus ancien est gardé), **gros fichiers oubliés**, **restes de désinstallation** (sauvegardés avant suppression). Les fichiers vont à la Corbeille |
 | **Performances** | **Démarrage** (durée réelle, impact estimé de chaque programme, activer/désactiver), **mode veille** (pause des applications inactives gourmandes, réveil automatique au clic), **mise à jour des logiciels** via winget (priorité aux logiciels vulnérables), **santé** (SMART, température, usure, espace, mémoire vive, batterie, alertes) |
-| **Confidentialité** | **Traces de navigation** (Chrome, Edge, Brave, Opera, Firefox ; favoris et mots de passe jamais touchés), **télémétrie et publicités Windows** (11 réglages réversibles), **webcam et micro** (applications ayant accédé, alerte en direct), **destructeur de fichiers** (écrasement aléatoire, avertissement SSD) |
+| **Confidentialité** | **Traces de navigation** (Chrome, Edge, Brave, Vivaldi, Opera, Firefox ; favoris et mots de passe jamais touchés), **télémétrie et publicités Windows** (11 réglages réversibles), **webcam et micro** (applications ayant accédé, alerte en direct), **destructeur de fichiers** (écrasement aléatoire, avertissement SSD) |
 | **Historique** | Quarantaine chiffrée AES-256-GCM (restaurer / supprimer), historique des détections exportable en CSV, rapports d'analyse, liste autorisée |
-| **Outils** | Audit de sécurité (Defender, pare-feu, UAC, SMBv1, RDP, mises à jour, BitLocker, hosts…), nettoyage (temporaires, caches des navigateurs, corbeille), gestionnaire de démarrage, gestionnaire de processus, journal |
+| **Outils** | Audit de sécurité (Defender, pare-feu, UAC, SMBv1, RDP, mises à jour, BitLocker, hosts…), gestionnaire de processus, journal |
 | **Réglages** | Démarrage avec Windows, zone de notification, analyses planifiées, ClamAV, sensibilité, VirusTotal, import de signatures, règles YARA personnelles |
 
 **Moteurs de détection :**
@@ -73,9 +73,9 @@ Chaque fichier du miroir est vérifié par SHA-256. Les bases ClamAV portent en 
 ## Obtenir Malryx.exe
 
 ### Option A : GitHub Actions (aucune installation sur ton PC)
-1. Ce code vit sur la branche **`opus-qt-3.0.5`** du dépôt **public** `Atamsphrow/Malryx-Windows` (branche d'essai de la réécriture Qt, séparée du `main` Flutter). Le dépôt doit être public pour que l'application télécharge les signatures sans authentification :
+1. Ce code vit sur la branche **`opus-qt-3.0.6`** du dépôt **public** `Atamsphrow/Malryx-Windows` (branche d'essai de la réécriture Qt, séparée du `main` Flutter). Le dépôt doit être public pour que l'application télécharge les signatures sans authentification :
    ```bash
-   git clone --branch opus-qt-3.0.5 https://github.com/Atamsphrow/Malryx-Windows.git
+   git clone --branch opus-qt-3.0.6 https://github.com/Atamsphrow/Malryx-Windows.git
    ```
    Ne jamais pousser ce code vers `Atamsphrow/Malryx` (dépôt Linux, autre projet).
 2. **Clé de signature des packs** : `python tools/gen_pack_key.py`, committe `malryx/pack_pubkey.txt`, puis ajoute le secret `MALRYX_PACK_KEY` (voir plus bas).
@@ -104,6 +104,13 @@ pip install -r requirements.txt
 python main.py
 ```
 
+### Tests automatiques
+```bash
+pip install pytest
+python -m pytest tests
+```
+Plus de 200 tests, dont la plupart reproduisent un vrai défaut corrigé. Ils travaillent dans un dossier temporaire : ni tes données, ni tes réglages ne sont touchés. Le build GitHub les lance toujours, sur un vrai Windows, avant de compiler ; sur ton PC, ajoute `-Tests` à `build.ps1` (ils écrivent le fichier de test EICAR, que l'antivirus en place peut effacer).
+
 ## Signature et avertissements SmartScreen / Defender
 Un exe non signé déclenche l'avertissement SmartScreen (« Windows a protégé votre ordinateur »). Les antivirus se méfient aussi des exe PyInstaller, que beaucoup de malwares utilisent. Malryx réduit le problème à chaque étape :
 
@@ -123,16 +130,16 @@ Azure Artifact Signing (environ 10 $/mois) n'accepte pour l'instant les particul
 
 ## Premier lancement
 - Au premier démarrage, Malryx copie ses moteurs dans `%LOCALAPPDATA%\Malryx`. Le chargement de ClamAV prend ensuite 30 à 60 s.
-- **Clic droit → Exécuter en tant qu'administrateur** (ou Réglages → Relancer en administrateur) débloque la protection Web, la réparation du registre et l'analyse des dossiers système.
+- Malryx n'a pas besoin d'être lancé en administrateur : Windows demande l'autorisation quand une action en a besoin. En administrateur (Réglages → Relancer en administrateur), l'analyse de la mémoire et des dossiers système va plus loin.
 - Réglages → « Lancer Malryx au démarrage de Windows » : la protection démarre alors avec la session, dans la zone de notification.
 - **Premier lancement :** les bases embarquées sont copiées dans `%LOCALAPPDATA%\\Malryx` (environ 230 Mo, quelques secondes). Aucune connexion n'est nécessaire.
 - **SmartScreen et Defender** peuvent avertir sur un exe non signé, surtout s'il suspend des processus et modifie le fichier hosts. L'installateur est en général moins signalé que l'exe portable. Voir la section « Signature ».
 
 ## Droits administrateur
 
-Malryx fonctionne en utilisateur standard. Quand Windows refuse une suppression (Program Files, dossiers de Windows, fichiers
-d'un autre compte), Malryx fait afficher la demande d'autorisation de Windows, **une seule fois par lot**, et seule cette action
-s'exécute en administrateur (`malryx/elevate.py`). Si vous refusez, rien n'est supprimé et la raison est affichée. Les dossiers
+Malryx fonctionne en utilisateur standard. Quand Windows refuse une action (fichiers de Program Files, de Windows ou d'un autre
+compte, registre, protection Web, certains réglages de confidentialité), Malryx fait afficher la demande d'autorisation de Windows,
+**une seule fois par lot**, et seule cette action s'exécute en administrateur (`malryx/elevate.py`). Si vous refusez, rien n'est supprimé et la raison est affichée. Les dossiers
 vitaux (Windows, Program Files, profils) sont toujours refusés pour la Corbeille et le destructeur, même en administrateur.
 
 ## Désinstallation
@@ -188,6 +195,8 @@ malryx/
   webprotect.py              blocage de domaines via le fichier hosts (URLhaus)
   android.py                 ADB : appareils, applis, permissions, stockage
   winsys.py                  Windows : registre, démarrage, tâches, processus, USB, Explorateur
+  known.py                   mémoire des fichiers déjà vérifiés (analyse rapide, lancement des programmes)
+  treat.py / elevate.py      traitement des menaces / action unique en administrateur (une question de Windows par lot)
   audit.py / cleaner.py      audit de sécurité / nettoyage (standard + approfondi)
   pcscan.py                  « Analyser mon PC » : agrégation des problèmes + corrections automatiques
   diskspace.py               doublons, gros fichiers, restes de désinstallation, Corbeille
@@ -198,13 +207,16 @@ malryx/
   netfetch.py / sigupdate.py téléchargements avec repli DNS-over-HTTPS (verrou hors ligne) / mise à jour en ligne
   network.py                 politique réseau : hors ligne par défaut, en ligne seulement en Wi-Fi (API WLAN)
   packs.py                   packs de signatures hors ligne : import (clé USB), export, vérification Ed25519
+  appupdate.py               signale la publication d'une nouvelle version (rien n'est téléchargé)
   uninstall.py               désinstallation complète (données, registre, hosts, pilote, réglages Windows)
+  crashlog.py / selftest.py  rapports d'erreur / autotest et diagnostic
   settings.py / paths.py     réglages JSON, ressources embarquées, dossier %LOCALAPPDATA%\Malryx
   gui/                       interface PySide6 (Qt) : 11 pages, zone de notification, dialogues
 rules/base.yar               règles YARA intégrées
 hashes.txt                   signatures SHA-256 intégrées
 driver/                      pilote noyau MalryxFlt (C, minifiltre) + compilation + installation en mode test
 build.ps1 / Malryx.spec     construction : exe portable + installateur (installer/Malryx.iss)
+tests/                       tests automatiques (pytest), lancés par le build GitHub avant la compilation
 tools/build_signatures.py    paquet de signatures + pack hors ligne signé (exécuté chaque jour par signatures.yml)
 tools/gen_pack_key.py        génère la paire de clés Ed25519 des packs
 VERSION                      numéro de version unique
@@ -218,7 +230,7 @@ sign.ps1                     signature (vrai certificat ou auto-signé)
 - Restes de désinstallation : uniquement les dossiers inutilisés depuis plus de 90 jours, sans programme en cours d'exécution ; les clés de registre sont exportées en `.reg` avant suppression.
 - Télémétrie : la valeur d'origine de chaque réglage est sauvegardée, et « Tout restaurer » revient à l'état initial.
 - Mode veille : à la fermeture de Malryx, toutes les applications endormies sont réveillées.
-- Destructeur : la seule action irréversible ; une double confirmation est demandée.
+- Destructeur : l'action est irréversible ; une confirmation est demandée, et les dossiers essentiels (disque entier, Windows, dossier personnel) sont refusés.
 
 ## Quarantaine
 Les fichiers sont chiffrés en **AES-256-GCM**, par blocs de 4 Mo authentifiés : un fichier modifié, tronqué ou dont les blocs sont réordonnés est refusé à la restauration. La clé de 256 bits est propre à chaque installation et protégée par **Windows DPAPI** : elle n'est utilisable que dans la session de l'utilisateur. Les éléments mis en quarantaine par les versions 2.2 et antérieures (format XOR) restent restaurables.

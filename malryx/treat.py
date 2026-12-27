@@ -6,6 +6,8 @@ import os
 
 from . import elevate, quarantine, winsys
 
+ABSENT = "déjà absent du disque"
+
 
 def neutralize(items, progress=None):
     """Renvoie [(élément, action ou None, raison de l'échec)], dans l'ordre reçu."""
@@ -20,6 +22,10 @@ def neutralize(items, progress=None):
                 winsys.fix_registry(reg)
                 done[i] = "registre réparé"
             else:
+                quarantine.check(t["path"])         # avant d'arrêter quoi que ce soit
+                if gone(t["path"]):
+                    done[i] = ABSENT
+                    continue
                 winsys.kill_process(t["path"])
                 waiting = []
                 quarantine.quarantine(t["path"], t, defer=waiting if can else None)
@@ -56,6 +62,16 @@ def neutralize(items, progress=None):
                 else:
                     done[i] = "registre réparé"
     return [(t, done.get(i), why.get(i)) for i, t in enumerate(items)]
+
+
+def gone(path):
+    try:
+        os.lstat(path)
+        return False
+    except FileNotFoundError:
+        return True
+    except OSError:                 # accès refusé, disque débranché… : ce n'est pas une preuve d'absence
+        return False
 
 
 def same_finding(a, b):

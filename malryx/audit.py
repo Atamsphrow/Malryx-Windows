@@ -83,7 +83,7 @@ def run(settings=None, clamav=None):
     foreign = webprotect.foreign_entries()
     add("Fichier hosts", WARN if foreign else OK,
         f"{len(foreign)} redirection(s) inconnue(s) : {foreign[0]}" if foreign else "Aucune redirection suspecte", None)
-    reg = winsys.registry_findings()
+    reg = [f for f in winsys.registry_findings() if not (settings and settings.is_excluded(winsys.registry_path(f)))]
     add("Détournements du registre", BAD if reg else OK,
         f"{len(reg)} modification(s) dangereuse(s) : lancez une analyse" if reg else "Aucun détournement détecté",
         "malryx:scan" if reg else None, "Analyser")

@@ -1,17 +1,26 @@
 """Base des pages + boîtes de dialogue partagées."""
+import webbrowser
 from datetime import datetime
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import (QDialog, QHBoxLayout, QLabel, QPushButton, QScrollArea, QVBoxLayout, QWidget,
+from PySide6.QtWidgets import (QDialog, QHBoxLayout, QLabel, QListWidget, QPushButton, QScrollArea, QVBoxLayout, QWidget,
                                QPlainTextEdit, QMessageBox)
 
+from ..cleaner import human
+from ..settings import when
 from .theme import C, VERDICT_COLORS, icon
 from .widgets import icon_label, label
 
 
+def scrolled(w):
+    """Occupe toute la place disponible, et défile si elle manque (petit écran, ou affichage de Windows agrandi à 150 %)."""
+    sa = QScrollArea(); sa.setWidgetResizable(True); sa.setWidget(w)
+    return sa
+
+
 class Page(QWidget):
-    def __init__(self, app, title, sub="", scroll=True):
+    def __init__(self, app, title, sub=""):
         super().__init__()
         self.app = app
         outer = QVBoxLayout(self)
@@ -32,12 +41,7 @@ class Page(QWidget):
         self.body = QVBoxLayout()
         self.body.setSpacing(16)
         lay.addLayout(self.body, 1)
-        if scroll:
-            sa = QScrollArea(); sa.setWidgetResizable(True); sa.setWidget(inner)
-            sa.setStyleSheet("QScrollArea{background:transparent} QScrollArea > QWidget > QWidget{background:transparent}")
-            outer.addWidget(sa)
-        else:
-            outer.addWidget(inner)
+        outer.addWidget(scrolled(inner))
 
     def on_show(self):
         pass
@@ -58,16 +62,24 @@ def btn(text, icon_name=None, obj=None, slot=None, color=None):
 def fmt_date(iso):
     if not iso:
         return "Jamais"
-    try:
-        d = datetime.fromisoformat(iso)
-    except ValueError:
-        return iso
-    delta = datetime.now() - d
-    if delta.days == 0:
-        return f"Aujourd'hui à {d:%H:%M}"
-    if delta.days == 1:
-        return f"Hier à {d:%H:%M}"
-    return f"{d:%d/%m/%Y à %H:%M}"
+    d = when(iso)
+    if d is None:
+        return str(iso)
+    days = (datetime.now().date() - d.date()).days          # en jours du calendrier : hier 23 h n'est pas « aujourd'hui »
+    return f"Aujourd'hui à {d:%H:%M}" if days == 0 else f"Hier à {d:%H:%M}" if days == 1 else f"{d:%d/%m/%Y à %H:%M}"
+
+
+def choose(parent, title, text, options, danger=False):
+    """Question à plusieurs réponses. Renvoie le numéro de la réponse, ou None si l'utilisateur annule."""
+    box = QMessageBox(parent)
+    box.setWindowTitle(title)
+    box.setText(text)
+    box.setIcon(QMessageBox.Warning if danger else QMessageBox.Question)
+    buttons = [box.addButton(o, QMessageBox.AcceptRole) for o in options]
+    cancel = box.addButton("Annuler", QMessageBox.RejectRole)
+    box.setEscapeButton(cancel); box.setDefaultButton(cancel if danger else buttons[0])
+    box.exec()
+    return buttons.index(box.clickedButton()) if box.clickedButton() in buttons else None
 
 
 def confirm(parent, title, text, ok="Confirmer", danger=False):
@@ -79,6 +91,22 @@ def confirm(parent, title, text, ok="Confirmer", danger=False):
     box.addButton("Annuler", QMessageBox.RejectRole)
     box.exec()
     return box.clickedButton() is yes
+
+
+def pick(parent, title, text, items, action):
+    """Liste où choisir des éléments. Renvoie ceux qui sont sélectionnés quand l'utilisateur valide, sinon []."""
+    d = QDialog(parent)
+    d.setWindowTitle(title); d.setMinimumWidth(440)
+    v = QVBoxLayout(d); v.setContentsMargins(22, 20, 22, 20); v.setSpacing(12)
+    v.addWidget(label(text, wrap=True))
+    box = QListWidget(); box.setSelectionMode(QListWidget.ExtendedSelection); box.addItems(items)
+    v.addWidget(box)
+    row = QHBoxLayout(); row.addStretch()
+    go = btn(action, obj="Primary", slot=d.accept); go.setEnabled(False)
+    box.itemSelectionChanged.connect(lambda: go.setEnabled(bool(box.selectedItems())))
+    row.addWidget(go); row.addWidget(btn("Fermer", slot=d.reject))
+    v.addLayout(row)
+    return [i.text() for i in box.selectedItems()] if d.exec() else []
 
 
 def info(parent, title, text):
@@ -150,8 +178,8 @@ class DetailDialog(QDialog):
         h.addLayout(tv, 1)
         v.addLayout(h)
         for k, val in (("Élément", r.get("package") or r.get("path")), ("SHA-256", r.get("sha256") or "—"),
-                       ("Taille", f"{r['size'] / 1e6:.2f} Mo" if r.get("size") else "—"),
-                       ("Détecté le", fmt_date(r.get("time") or r.get("date"))), ("Action", r.get("action"))):
+                       ("Taille", human(r["size"]) if r.get("size") else "—"),
+                       ("Détecté le", fmt_date(r.get("time") or r.get("date") or "—")), ("Action", r.get("action"))):
             if k == "Action" and not val:
                 continue
             row = QHBoxLayout()
@@ -160,14 +188,14 @@ class DetailDialog(QDialog):
             row.addWidget(kl); row.addWidget(vl, 1)
             v.addLayout(row)
         v.addWidget(label("Pourquoi Malryx l'a signalé", "Section"))
-        reasons = QPlainTextEdit("\n".join("• " + x for x in r.get("reasons", [])))
+        reasons = QPlainTextEdit("\n".join("• " + x for x in r.get("reasons") or []))
         reasons.setReadOnly(True); reasons.setMaximumHeight(150)
         v.addWidget(reasons)
         bar = QHBoxLayout()
         if r.get("sha256"):
             bar.addWidget(btn("Copier le hash", slot=lambda: QGuiApplication.clipboard().setText(r["sha256"])))
-            bar.addWidget(btn("Voir sur VirusTotal", "eye", slot=lambda: __import__("webbrowser").open(
-                f"https://www.virustotal.com/gui/file/{r['sha256']}")))
+            bar.addWidget(btn("Voir sur VirusTotal", "eye",
+                              slot=lambda: webbrowser.open(f"https://www.virustotal.com/gui/file/{r['sha256']}")))
         bar.addStretch()
         for text, key, obj in actions:
             bar.addWidget(btn(text, obj=obj, slot=lambda _=False, k=key: self._pick(k)))
@@ -182,7 +210,7 @@ class DetailDialog(QDialog):
 class RansomwareDialog(QDialog):
     def __init__(self, parent, data):
         super().__init__(parent)
-        self.setWindowTitle("Malryx – Attaque de ransomware bloquée")
+        self.setWindowTitle("Malryx – Ransomware")
         self.setWindowFlag(Qt.WindowStaysOnTopHint)
         self.setMinimumWidth(560)
         self.choice = None
@@ -196,7 +224,7 @@ class RansomwareDialog(QDialog):
         tv.addWidget(label(data["reason"], muted=True, wrap=True))
         h.addLayout(tv, 1)
         v.addLayout(h)
-        sus = data.get("suspended") or []
+        sus = self.suspended = data.get("suspended") or []
         if sus:
             p = sus[0]
             v.addWidget(label(f"Le programme <b>{p['name']}</b> (PID {p['pid']}) a été <b>suspendu</b> : "
@@ -209,12 +237,18 @@ class RansomwareDialog(QDialog):
             bar.addWidget(btn("C'est un programme de confiance", slot=lambda: self._pick("resume")))
             bar.addWidget(btn("Arrêter et mettre en quarantaine", "trash", "Danger", slot=lambda: self._pick("kill")))
         else:
+            bar.addWidget(btn("Fermer", slot=self.reject))
             bar.addWidget(btn("Lancer une analyse", "search", "Primary", slot=lambda: self._pick("scan")))
         v.addLayout(bar)
 
     def _pick(self, k):
         self.choice = k
         self.accept()
+
+    def reject(self):
+        """Fermer sans choisir laisserait le programme figé pour toujours."""
+        if not self.suspended:
+            super().reject()
 
 
 class _Absent:

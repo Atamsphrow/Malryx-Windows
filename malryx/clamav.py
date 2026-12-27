@@ -15,6 +15,8 @@ Fiabilité sous Windows :
 import hashlib
 import json
 import os
+import queue
+import shutil
 import socket
 import struct
 import subprocess
@@ -27,9 +29,10 @@ from . import paths
 from .paths import IS_WIN, clam_dir, clam_home, find_tool, resource
 
 NO_WINDOW = 0x08000000 if IS_WIN else 0
-CHUNK = 64 * 1024
+CHUNK = 1024 * 1024
 STREAM_MAX = 200 * 1024 * 1024          # = StreamMaxLength : au-delà, clamd refuse le flux
 LOAD_TIMEOUT = 900                      # un vieux PC à disque dur peut mettre plusieurs minutes
+STALL = 180                             # secondes sans aucune donnée reçue : la mise à jour est abandonnée
 RAM_NEEDED = 1.3e9
 DLL_ERRORS = {0xC0000135, 0xC000007B, 0xC0000142, 0xC0000139}
 
@@ -110,6 +113,7 @@ class ClamAV:
         self._abort = False
         self._closed = False
         self._restarts = []
+        self._loaded_key = None         # bases chargées en mémoire par clamd
         self._start_lock = threading.Lock()
 
     # ---------- informations ----------
@@ -131,6 +135,18 @@ class ClamAV:
 
     def has_db(self):
         return any(self.db_dir.glob("*.c[vl]d")) or any(self.db_dir.glob("*.hdb"))
+
+    def db_key(self):
+        """Change à chaque mise à jour des bases."""
+        out = []
+        for f in sorted(self.db_dir.glob("*.*")):
+            if f.suffix in (".cvd", ".cld", ".cud", ".hdb", ".hsb", ".ndb", ".ldb", ".yar", ".yara", ".fp", ".sfp", ".ign2"):
+                try:
+                    st = f.stat()
+                    out.append((f.name, st.st_size, st.st_mtime_ns))
+                except OSError:
+                    continue
+        return out
 
     def db_info(self):
         files = list(self.db_dir.glob("*.c[vl]d"))
@@ -227,7 +243,6 @@ class ClamAV:
         for old in tmp.glob("*"):          # fichiers temporaires laissés par un arrêt brutal
             try:
                 if old.is_dir():
-                    import shutil
                     shutil.rmtree(old, ignore_errors=True)
                 else:
                     old.unlink()
@@ -242,7 +257,7 @@ class ClamAV:
             "StreamMaxLength 200M",
             "MaxFileSize 200M",
             "MaxScanSize 400M",
-            "MaxThreads 4",
+            "MaxThreads 12",                    # créés seulement au besoin : l'analyse en utilise jusqu'à 8
             "ConcurrentDatabaseReload no",      # pas de second jeu de signatures en mémoire pendant une mise à jour
             f'LogFile "{self.log_file}"',
             "LogFileMaxSize 5M",
@@ -324,7 +339,7 @@ class ClamAV:
 
     def _try_start(self, wait, timeout):
         """Un lancement de clamd. Retourne (prêt, inutile_de_réessayer)."""
-        self.port = _free_port()
+        self.port, key = _free_port(), self.db_key()
         conf = self._write_conf()
         for f in (self.log_file,):                          # journal de ce démarrage uniquement
             try:
@@ -363,7 +378,7 @@ class ClamAV:
                 return False, (code & 0xFFFFFFFF) in DLL_ERRORS
             if self._command(b"zPING\0", timeout=2) == "PONG":
                 self.version = self._command(b"zVERSION\0")
-                self.state, self._ever_ready = "prêt", True
+                self.state, self._ever_ready, self._loaded_key = "prêt", True, key
                 self.load_seconds = time.time() - t0
                 self.log(f"[ClamAV] prêt en {self.load_seconds:.0f} s – {self.version}")
                 return True, False
@@ -544,15 +559,24 @@ class ClamAV:
         return data.rstrip(b"\0").decode("utf-8", "ignore").strip()
 
     # ---------- analyse ----------
-    def scan_bytes_stream(self, fileobj):
+    def discreet(self, on):
+        """Pendant une analyse, ClamAV laisse passer d'abord les programmes ouverts : l'ordinateur reste fluide (Windows)."""
+        proc = self.proc
+        if IS_WIN and proc is not None:
+            import psutil
+            try:
+                psutil.Process(proc.pid).nice(psutil.BELOW_NORMAL_PRIORITY_CLASS if on else psutil.NORMAL_PRIORITY_CLASS)
+            except psutil.Error:
+                pass
+
+    def _instream(self, data):
         with socket.create_connection(("127.0.0.1", self.port), timeout=120) as s:
-            s.sendall(b"zINSTREAM\0")
-            while True:
-                chunk = fileobj.read(CHUNK)
-                if not chunk:
-                    break
-                s.sendall(struct.pack("!L", len(chunk)) + chunk)
-            s.sendall(struct.pack("!L", 0))
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)     # sinon Windows peut retenir les petits envois jusqu'à 0,2 s
+            head, view = b"zINSTREAM\0", memoryview(data)
+            for i in range(0, len(view), CHUNK):
+                chunk = view[i:i + CHUNK]
+                s.sendall(head + struct.pack("!L", len(chunk))); s.sendall(chunk); head = b""
+            s.sendall(head + struct.pack("!L", 0))
             return self._recv(s)
 
     @staticmethod
@@ -561,28 +585,22 @@ class ClamAV:
             return resp.split(":", 1)[-1].replace("FOUND", "").strip()
         return None
 
-    def scan(self, path):
-        """Retourne le nom de la menace, ou None."""
+    def check(self, data):
+        """Renvoie (nom de la menace ou None, ClamAV a-t-il vraiment répondu ?) : une panne ou un délai dépassé ne doit
+        jamais passer pour « fichier sain »."""
         if not self.ready:
-            return None
+            return None, False
+        if len(data) > STREAM_MAX:          # trop gros pour ClamAV, aujourd'hui comme demain : les autres moteurs décident
+            return None, True
         try:
-            if os.path.getsize(path) > STREAM_MAX:
-                return None
-            with open(path, "rb") as f:
-                return self._found(self.scan_bytes_stream(f))
+            resp = self._instream(data)
         except OSError:
             self._check_alive()
-            return None
+            return None, False
+        return self._found(resp), bool(resp) and resp.endswith(("OK", "FOUND"))
 
     def scan_data(self, data):
-        if not self.ready:
-            return None
-        import io
-        try:
-            return self._found(self.scan_bytes_stream(io.BytesIO(data)))
-        except OSError:
-            self._check_alive()
-            return None
+        return self.check(data)[0]
 
     # ---------- autotest et rapport ----------
     def deps(self, strict=False):
@@ -666,24 +684,60 @@ class ClamAV:
                                  creationflags=NO_WINDOW)
         except OSError as e:
             return False, str(e)
-        out = []
-        for line in p.stdout:
-            line = line.strip()
-            if line:
-                out.append(line)
-                if on_line:
-                    on_line(line)
-        p.wait()
-        ok = p.returncode in (0, 1) and self.has_db()  # 1 = déjà à jour
-        if ok and self.ready:
-            self._command(b"zRELOAD\0")
-        return ok, "\n".join(out[-5:])
+        lines = queue.Queue()
+
+        def read():
+            for line in p.stdout:
+                lines.put(line.strip())
+            lines.put(None)
+        threading.Thread(target=read, daemon=True, name="freshclam").start()
+        out, size, alive = [], 0, time.monotonic()
+        try:
+            while True:
+                try:
+                    line = lines.get(timeout=1)
+                except queue.Empty:         # rien n'est affiché pendant un gros téléchargement : on suit la taille des fichiers reçus
+                    now = self._incoming()
+                    if now != size:
+                        size, alive = now, time.monotonic()
+                    elif time.monotonic() - alive > STALL:
+                        return False, "\n".join(out[-4:] + ["les serveurs de ClamAV ne répondent plus"])
+                    if on_line:             # peut lever Stopped : l'annulation est prise en compte tout de suite
+                        on_line(f"Signatures ClamAV : {size / 1e6:.0f} Mo reçus" if size else out[-1] if out else "Connexion aux serveurs de ClamAV…")
+                    continue
+                if line is None:
+                    break
+                if line:
+                    out.append(line); alive = time.monotonic()
+                    if on_line:
+                        on_line(line)
+            p.wait()
+        finally:
+            if p.poll() is None:
+                p.kill(); p.wait()
+                for d in self.db_dir.glob("tmp.*"):
+                    shutil.rmtree(d, ignore_errors=True)
+        return p.returncode in (0, 1) and self.has_db(), "\n".join(out[-5:])        # 1 = déjà à jour
+
+    def _incoming(self):
+        """Octets déjà reçus par freshclam dans son dossier temporaire."""
+        n = 0
+        for f in self.db_dir.glob("tmp.*/*"):
+            try:
+                n += f.stat().st_size
+            except OSError:
+                continue
+        return n
 
     def reload_or_start(self):
+        """Après une mise à jour. Des bases inchangées ne sont pas relues : cela occupait le processeur une minute par jour,
+        deux fois de suite, pendant laquelle ClamAV ne répondait plus."""
         if self.busy:          # chargement déjà en cours : clamd relira ses bases de lui-même (SelfCheck)
             return True
         if self.ready:
-            self.check_db()
-            self._command(b"zRELOAD\0")
+            if self.db_key() != self._loaded_key:
+                self.check_db()
+                self._loaded_key = self.db_key()
+                self._command(b"zRELOAD\0")
             return True
         return self.start()

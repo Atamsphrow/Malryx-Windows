@@ -15,10 +15,11 @@
       powershell -ExecutionPolicy Bypass -File build.ps1
       powershell -ExecutionPolicy Bypass -File build.ps1 -NoInstaller -SelfSign
       powershell -ExecutionPolicy Bypass -File build.ps1 -NoClamDB        # sans bases ClamAV (développement uniquement)
+      powershell -ExecutionPolicy Bypass -File build.ps1 -Tests           # lance aussi les tests (toujours faits sur GitHub)
   Signature avec un vrai certificat : définir MALRYX_PFX et MALRYX_PFX_PASSWORD (voir sign.ps1).
   Miroir de signatures utilisé pour l'embarquement : -MirrorRepo propriétaire/dépôt (défaut : Atamsphrow/Malryx-Windows).
 #>
-param([switch]$NoClamDB, [switch]$NoClamAV, [switch]$NoInstaller, [switch]$SelfSign, [switch]$NoBootloaderRebuild,
+param([switch]$NoClamDB, [switch]$NoClamAV, [switch]$NoInstaller, [switch]$SelfSign, [switch]$NoBootloaderRebuild, [switch]$Tests,
       [string]$MirrorRepo = "Atamsphrow/Malryx-Windows")
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
@@ -57,6 +58,24 @@ Step "Dépendances Python"
 python --version
 python -m pip install --upgrade pip --quiet
 python -m pip install -r requirements.txt --quiet
+
+# Les tests de non-régression, avant de compiler. Sur un PC, seulement avec -Tests : ils écrivent le fichier de test EICAR,
+# que l'antivirus en place effacerait.
+if ($Tests -or $env:GITHUB_ACTIONS) {
+    Step "Tests"
+    python -m pip install "pytest>=9" --quiet
+    $env:PYTHONIOENCODING = "utf-8"
+    python -m pytest tests -q -rf --tb=short -p no:cacheprovider -o faulthandler_timeout=180 -o faulthandler_exit_on_timeout=true |
+        Tee-Object -Variable result
+    $code = $LASTEXITCODE
+    Remove-Item Env:PYTHONIOENCODING
+    if ($code -ne 0) {
+        $failed = @($result | Where-Object { $_ -match '^(FAILED|ERROR) ' })
+        if ($env:GITHUB_ACTIONS) { $failed | Select-Object -First 8 | ForEach-Object { Write-Host "::error title=Test en échec::$_" } }
+        throw "$($failed.Count) test(s) en échec (code $code)"
+    }
+}
+
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 $vs = $null
 if (Test-Path $vswhere) { $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath }

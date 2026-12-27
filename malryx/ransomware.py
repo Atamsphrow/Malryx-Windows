@@ -1,22 +1,22 @@
 """Bouclier anti-ransomware.
 
 Deux détecteurs complémentaires :
-1. Fichiers-appâts (canaris) cachés dans Documents, Bureau, Images. Aucun programme légitime
-   ne les touche : s'ils sont modifiés, renommés ou supprimés, c'est un chiffrement en cours.
-2. Comportement : rafale de fichiers modifiés/renommés dans les dossiers personnels, avec
-   contenu à forte entropie (chiffré) ou extensions inconnues.
+1. Fichiers-appâts (canaris) cachés dans Documents, Bureau, Images, Téléchargements. Un appât réécrit ou renommé est un
+   chiffrement en cours.
+2. Comportement : plusieurs documents deviennent illisibles en quelques secondes. Un document compte s'il a perdu son
+   format (un .docx ou un .jpg dont le début n'est plus que du bruit) ou s'il est renommé avec une extension inconnue
+   (photo.jpg → photo.jpg.locked). Copier, décompresser, télécharger ou retoucher des photos ne déclenche donc rien.
 
-En cas d'alerte, le processus qui écrit le plus sur le disque est SUSPENDU (pas tué) et
-l'utilisateur choisit : arrêter + quarantaine, ou reprendre.
+En cas d'alerte, le programme qui écrit le plus est SUSPENDU (pas tué) ; si les dégâts continuent, ce n'était pas lui : il
+est relancé et le suivant est suspendu. L'utilisateur choisit ensuite : arrêter + quarantaine, ou reprendre.
 """
 import os
 import threading
 import time
 from collections import deque
-from pathlib import Path
 
-from .engine import entropy
 from . import winsys
+from .engine import entropy
 from .paths import IS_WIN, is_own_executable
 
 try:
@@ -25,40 +25,95 @@ except ImportError:
     psutil = None
 
 CANARY_NAMES = ["!_Malryx_Factures_2024.docx", "~Malryx_Releve_bancaire.xlsx", "zz_Malryx_photos.jpg"]
-KNOWN_EXT = {".docx", ".doc", ".xlsx", ".xls", ".pptx", ".pdf", ".jpg", ".jpeg", ".png", ".gif", ".txt",
-             ".mp3", ".mp4", ".zip", ".rar", ".7z", ".csv", ".odt", ".psd", ".mov", ".avi", ".heic", ".webp",
-             ".tmp", ".lnk", ".ini", ".json", ".xml", ".html", ".py", ".js", ".log", ".bak", ".svg", ".md"}
-SAFE_PROCS = {"system", "registry", "svchost.exe", "msmpeng.exe", "searchindexer.exe", "explorer.exe",
-              "onedrive.exe", "dropbox.exe", "googledrivefs.exe", "malryx.exe", "python.exe", "pythonw.exe",
-              "tiworker.exe", "trustedinstaller.exe", "mbamservice.exe", "csrss.exe", "smss.exe", "wininit.exe",
-              "lsass.exe", "services.exe", "memcompression"}
-BURST_WINDOW, BURST_COUNT = 10, 30
+# début normal d'un document : s'il n'y est plus et que le contenu n'est que du bruit, le fichier a été chiffré
+_ZIP, _OLE = (b"PK",), (b"\xd0\xcf\x11\xe0",)
+HEADERS = {".docx": _ZIP + _OLE, ".xlsx": _ZIP + _OLE, ".pptx": _ZIP + _OLE, ".odt": _ZIP, ".ods": _ZIP, ".odp": _ZIP, ".zip": _ZIP,
+           ".doc": _OLE + _ZIP + (b"{\\rtf",), ".xls": _OLE + _ZIP, ".ppt": _OLE + _ZIP, ".pdf": (b"%PDF",), ".rar": (b"Rar!",),
+           ".7z": (b"7z",), ".jpg": (b"\xff\xd8", b"\x89PNG", b"RIFF"), ".jpeg": (b"\xff\xd8", b"\x89PNG", b"RIFF"),
+           ".png": (b"\x89PNG", b"\xff\xd8", b"RIFF"), ".gif": (b"GIF8",), ".bmp": (b"BM",), ".psd": (b"8BPS",),
+           ".txt": (), ".csv": (), ".md": (), ".html": (), ".xml": (), ".json": (), ".rtf": (b"{\\rtf",), ".svg": (), ".py": ()}
+DOCUMENTS = set(HEADERS) | {
+    ".mp3", ".mp4", ".m4a", ".m4v", ".mov", ".avi", ".mkv", ".webm", ".wmv", ".flv", ".wav", ".flac", ".ogg", ".opus", ".wma", ".heic",
+    ".webp", ".avif", ".tif", ".tiff", ".raw", ".cr2", ".cr3", ".nef", ".arw", ".dng", ".pst", ".ost", ".kdbx", ".accdb", ".mdb",
+    ".sql", ".db", ".sqlite", ".dwg", ".ai", ".indd", ".eml", ".msg", ".one", ".epub", ".cbz", ".cbr", ".iso", ".vhdx", ".exe", ".msi"}
+# ajoutées par des logiciels ordinaires en enregistrant ou en téléchargeant
+HARMLESS = {".tmp", ".bak", ".old", ".orig", ".part", ".partial", ".crdownload", ".download", ".lnk", ".ini", ".log", ".sav", ".swp",
+            ".lock", ".gz", ".xz", ".bz2", ".zst", ".tar", ".sha256", ".md5", ".asc", ".sig", ".url", ".torrent", ".aria2"}
+# programmes de Windows qui écrivent beaucoup : reconnus à leur emplacement, un malware peut porter le même nom
+SYSTEM_NAMES = {"system", "registry", "memcompression", "secure system"}
+WINDOW, LIMIT = 15, 8           # secondes ; points nécessaires pour donner l'alerte
+
+_ours, _ours_lock = {}, threading.Lock()
 
 
-def _hide(path):
+def ours(*paths):
+    """Fichiers que Malryx lui-même réécrit (destruction sécurisée) : ignorés pendant 10 secondes."""
+    now = time.time()
+    with _ours_lock:
+        if len(_ours) > 2000:
+            for k in [k for k, t in _ours.items() if t < now]:
+                del _ours[k]
+        for p in paths:
+            _ours[os.path.normcase(str(p))] = now + 10
+
+
+def _is_ours(path):
+    with _ours_lock:
+        return _ours.get(os.path.normcase(path), 0) > time.time()
+
+
+def _attributes(path, value):
     if IS_WIN:
         import ctypes
-        ctypes.windll.kernel32.SetFileAttributesW(str(path), 0x2 | 0x4)  # caché + système
+        ctypes.windll.kernel32.SetFileAttributesW(str(path), value)
+
+
+def _ext(path):
+    return os.path.splitext(path)[1].lower()
+
+
+def _noise(path):
+    """Début du fichier s'il n'est que du bruit (chiffré ou compressé) ; None sinon. Les ransomwares rapides ne chiffrent que
+    les premiers Ko, c'est donc là qu'il faut regarder."""
+    try:
+        if winsys.cloud_only(os.stat(path)):        # OneDrive : le lire obligerait Windows à le télécharger
+            return None
+        with open(path, "rb") as f:
+            head = f.read(4096)
+    except OSError:
+        return None
+    return head if len(head) >= 1024 and entropy(head) > 8 - 330 / len(head) else None
+
+
+def damage(kind, path, dest=None):
+    """Points donnés à un événement du disque : 0 = normal, 1 = document rendu illisible."""
+    target = dest or path
+    was, now = _ext(path), _ext(target)
+    if dest and was in DOCUMENTS and now not in DOCUMENTS and now not in HARMLESS and now:
+        head = _noise(dest)
+        return int(dest.lower().startswith(path.lower() + ".") or head is not None and not head.startswith(HEADERS.get(was) or ()))
+    if now in HEADERS:
+        head = _noise(target)
+        return int(head is not None and not head.startswith(HEADERS[now] or (b"\x1f\x8b",)))
+    if now and now not in DOCUMENTS and now not in HARMLESS and _ext(os.path.splitext(target)[0]) in DOCUMENTS:
+        return int(_noise(target) is not None)          # nouveau fichier photo.jpg.locked
+    return 0
 
 
 class RansomwareShield:
+    CONTENT = b"Malryx canary - ne pas supprimer. " * 120
+
     def __init__(self, settings, emit):
         self.settings, self.emit = settings, emit
         self.canaries = set()
-        self.events = deque()
+        self.hits = deque()             # (instant, points, fichier) des événements suspects récents
         self.lock = threading.Lock()
         self.last_alert = 0
         self.suspended = {}
-        self._io_prev = {}
         self.armed_at = 0
+        self.roots = ()
 
     # ---------- fichiers-appâts ----------
-    def canary_dirs(self):
-        home = Path.home()
-        return [d for d in (home / "Documents", home / "Desktop", home / "Pictures", home / "Downloads") if d.exists()]
-
-    CONTENT = b"Malryx canary - ne pas supprimer. " * 120
-
     def _intact(self, path):
         try:
             with open(path, "rb") as f:
@@ -68,125 +123,151 @@ class RansomwareShield:
 
     def deploy(self):
         self.armed_at = time.time() + 5  # ignore les événements dus à notre propre écriture
-        self.canaries.clear()
-        for d in self.canary_dirs():
+        dirs, canaries = winsys.user_dirs(), set()
+        for d in dirs:
             for name in CANARY_NAMES:
                 p = d / name
                 try:
-                    if not p.exists():
+                    if not self._intact(p):
+                        _attributes(p, 0x80)            # un fichier caché ne peut pas être réécrit tel quel
                         head = b"PK\x03\x04" if name.endswith(("docx", "xlsx")) else b"\xff\xd8\xff\xe0"
                         p.write_bytes(head + self.CONTENT)
-                        _hide(p)
-                    self.canaries.add(os.path.normcase(str(p)))
+                        _attributes(p, 0x2 | 0x4)       # caché + système
+                    canaries.add(os.path.normcase(str(p)))
                 except OSError:
                     continue
-        return len(self.canaries)
+        self.canaries = canaries
+        self.roots = tuple(os.path.normcase(str(d)).rstrip(os.sep) + os.sep for d in dirs)
+        return len(canaries)
 
     def remove(self):
-        for c in list(self.canaries):
+        canaries, self.canaries = self.canaries, set()
+        for c in canaries:
             try:
-                if IS_WIN:
-                    import ctypes
-                    ctypes.windll.kernel32.SetFileAttributesW(c, 0x80)
+                _attributes(c, 0x80)
                 os.remove(c)
             except OSError:
                 pass
-        self.canaries.clear()
 
     # ---------- événements disque ----------
     def on_event(self, kind, path, dest=None):
-        if not self.settings["ransomware"]:
+        if not self.settings["ransomware"] or time.time() < self.armed_at:
             return
-        if time.time() < self.armed_at:
+        key = os.path.normcase(path)
+        if not key.startswith(self.roots) and not (dest and os.path.normcase(dest).startswith(self.roots)) or _is_ours(path):
             return
-        np = os.path.normcase(path)
-        if np in self.canaries or (dest and os.path.normcase(dest) in self.canaries):
-            if kind == "modified" and self._intact(path):
-                return  # simple accès / mise à jour des attributs
-            self._alert(f"fichier-appât {('modifié' if kind == 'modified' else 'supprimé ou renommé')} : {Path(path).name}")
+        if key in self.canaries:
+            points = self._canary(kind, path, dest)
+        else:
+            points = damage(kind, path, dest) if kind != "deleted" else 0
+        if not points:
             return
-        if not any(np.startswith(os.path.normcase(str(d))) for d in self.canary_dirs()):
-            return
-        now = time.time()
-        target = dest or path
-        weird = Path(target).suffix.lower() not in KNOWN_EXT and len(Path(target).suffix) > 0
+        now, target = time.time(), os.path.normcase(dest or path)
         with self.lock:
-            self.events.append((now, target, weird))
-            while self.events and now - self.events[0][0] > BURST_WINDOW:
-                self.events.popleft()
-            n = len(self.events)
-            n_weird = sum(1 for e in self.events if e[2])
-        if n >= BURST_COUNT:
-            sample = [e[1] for e in list(self.events)[-8:]]
-            high = sum(1 for f in sample if self._encrypted(f))
-            if high >= 5 or n_weird >= BURST_COUNT // 2:
-                self._alert(f"{n} fichiers personnels modifiés en {BURST_WINDOW} s "
-                            f"({high}/8 au contenu chiffré, {n_weird} extensions inconnues)")
+            while self.hits and now - self.hits[0][0] > WINDOW:
+                self.hits.popleft()
+            if any(f == target for _, _, f in self.hits):       # un même fichier ne compte qu'une fois
+                return
+            self.hits.append((now, points, target))
+            total, n = sum(p for _, p, _ in self.hits), len(self.hits)
+        if total >= LIMIT:
+            self._alert(f"fichier-appât attaqué : {os.path.basename(path)}" if points >= LIMIT else
+                        f"{n} documents rendus illisibles en moins de {WINDOW} s")
 
-    @staticmethod
-    def _encrypted(path):
-        try:
-            with open(path, "rb") as f:
-                data = f.read(65536)
-            # les formats déjà compressés (zip, jpg…) ont une forte entropie : on exige > 7.9
-            return len(data) > 1024 and entropy(data) > 7.9 and data[:2] not in (b"PK", b"\xff\xd8", b"\x89P")
-        except OSError:
-            return False
+    def _canary(self, kind, path, dest):
+        """Appât réécrit ou renommé : chiffrement certain. Seulement supprimé ou déplacé : un nettoyage peut en être la
+        cause ; il compte pour moitié et doit être confirmé par d'autres fichiers abîmés."""
+        if kind in ("created", "modified"):
+            return 0 if not os.path.exists(path) or self._intact(path) else LIMIT
+        if kind == "moved" and not (_ext(dest) == _ext(path) and self._intact(dest)):
+            return LIMIT
+        threading.Timer(WINDOW, self._put_back, args=(path,)).start()
+        return LIMIT // 2
+
+    def _put_back(self, path):
+        if self.settings["ransomware"] and os.path.normcase(path) in self.canaries and not os.path.exists(path) \
+                and os.path.isdir(os.path.dirname(path)):
+            self.deploy()
 
     # ---------- réaction ----------
-    def top_writers(self, n=3):
+    def _innocent(self, exe, name):
+        from .execguard import SHELLS, trusted_location
+        name = (name or "").lower()
+        if name in SYSTEM_NAMES or not exe:
+            return True
+        windows = os.path.normcase(os.environ.get("SystemRoot") or r"C:\Windows") + os.sep
+        return is_own_executable(exe) or self.settings.is_excluded(exe) or \
+            os.path.normcase(exe).startswith(windows) and trusted_location(exe) and name not in SHELLS
+
+    def top_writers(self, n=5, seconds=1.0):
+        """Programmes qui écrivent le plus en ce moment. Ceux installés dans Program Files passent après les autres : un
+        ransomware s'exécute presque toujours depuis Téléchargements, Temp ou AppData."""
         if psutil is None:
             return []
-        snap = {}
-        for p in psutil.process_iter(["pid", "name", "exe"]):
+        from .execguard import trusted_location
+        before = {}
+        for p in psutil.process_iter():
             try:
-                io = p.io_counters()
-                snap[p.pid] = (io.write_bytes, p.info["name"], p.info["exe"])
-            except (psutil.NoSuchProcess, psutil.AccessDenied, AttributeError):
+                before[p.pid] = p.io_counters().write_bytes
+            except (psutil.Error, AttributeError, OSError):
                 continue
-        time.sleep(1.0)
-        deltas = []
+        time.sleep(seconds)
         try:        # clamd, freshclam, adb… lancés par Malryx : ils écrivent beaucoup, ce ne sont jamais des coupables
             own = {os.getpid()} | {c.pid for c in psutil.Process().children(recursive=True)}
         except psutil.Error:
             own = {os.getpid()}
-        for p in psutil.process_iter(["pid"]):
-            try:
-                if p.pid in snap and p.pid not in own:
-                    w0, name, exe = snap[p.pid]
-                    if (name or "").lower() in SAFE_PROCS or is_own_executable(exe):
-                        continue
-                    d = p.io_counters().write_bytes - w0
-                    if d > 0:
-                        deltas.append((d, p.pid, name, exe))
-            except (psutil.NoSuchProcess, psutil.AccessDenied, AttributeError):
+        out = []
+        for p in psutil.process_iter(["name", "exe"]):
+            if p.pid not in before or p.pid in own or p.pid in self.suspended:
                 continue
-        return sorted(deltas, reverse=True)[:n]
+            try:
+                written = p.io_counters().write_bytes - before[p.pid]
+            except (psutil.Error, AttributeError, OSError):
+                continue
+            if written > 0 and not self._innocent(p.info["exe"], p.info["name"]):
+                out.append((not trusted_location(p.info["exe"]), written, p.pid, p.info["name"], p.info["exe"]))
+        return [x[1:] for x in sorted(out, key=lambda x: x[:3], reverse=True)[:n]]
 
     def _alert(self, reason):
-        if time.time() - self.last_alert < 20:
+        now = time.time()
+        if now - self.last_alert < 20:
             return
-        self.last_alert = time.time()
-        threading.Thread(target=self._respond, args=(reason,), daemon=True).start()
+        self.last_alert = now
+        threading.Thread(target=self._respond, args=(reason,), daemon=True, name="ransomware").start()
+
+    def _still_going(self, since, seconds=2.5):
+        end = time.time() + seconds
+        while time.time() < end:
+            time.sleep(0.1)
+            with self.lock:
+                if any(t > since + 0.3 for t, _, _ in self.hits):
+                    return True
+        return False
 
     def _respond(self, reason):
-        culprits = self.top_writers()
-        suspended = []
-        for d, pid, name, exe in culprits[:1]:
+        culprits, suspended = self.top_writers(), []
+        for written, pid, name, exe in culprits[:3]:
             try:
                 psutil.Process(pid).suspend()
-                self.suspended[pid] = exe
-                suspended.append({"pid": pid, "name": name, "exe": exe, "written_mb": round(d / 1e6, 1)})
-            except Exception:
+            except (psutil.Error, OSError):
                 continue
+            self.suspended[pid] = exe
+            suspended = [{"pid": pid, "name": name, "exe": exe, "written_mb": round(written / 1e6, 1)}]
+            if not self._still_going(time.time()):
+                break
+            self.resume(pid)            # les dégâts continuent sans lui : ce n'était pas le coupable
+            suspended = []
+        self.last_alert = time.time()
         self.emit("ransomware", {"reason": reason, "suspended": suspended,
                                  "candidates": [{"pid": p, "name": n, "exe": e} for _, p, n, e in culprits]})
+        with self.lock:
+            self.hits.clear()
         self.deploy()
 
     def resume(self, pid):
         try:
             psutil.Process(pid).resume()
-        except Exception:
+        except (psutil.Error, OSError):
             pass
         self.suspended.pop(pid, None)
 

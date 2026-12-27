@@ -9,15 +9,12 @@ Connexion limitée (partage de connexion du téléphone, forfait mobile) : les g
 seules les mises à jour incrémentales (quelques centaines de Ko) sont autorisées.
 """
 import socket
-import subprocess
 import threading
 import time
 import urllib.request
 
 from . import netfetch
 from .paths import IS_WIN
-
-NO_WINDOW = 0x08000000 if IS_WIN else 0
 
 
 # ---------------------------------------------------------------------------- Wi-Fi (API WLAN native)
@@ -97,20 +94,36 @@ def any_connection():
 
 
 # ---------------------------------------------------------------------------- coût / accès Internet
+def _cost():
+    """Coût de la connexion selon Windows (NLM_CONNECTION_COST), demandé directement à Windows : lancer PowerShell pour cela
+    toutes les cinq minutes occupait le processeur pendant une seconde."""
+    import ctypes
+    from ctypes import wintypes
+    ole, ptr = ctypes.OleDLL("ole32"), ctypes.c_void_p
+    ids = [(ctypes.c_ubyte * 16)() for _ in range(2)]
+    for text, raw in zip(("{DCB00C01-570F-4A9B-8D69-199FDBA5723B}", "{DCB00008-570F-4A9B-8D69-199FDBA5723B}"), ids):
+        ole.CLSIDFromString(ctypes.c_wchar_p(text), raw)        # NetworkListManager, INetworkCostManager
+    ole.CoInitializeEx(None, 0)
+    try:
+        obj, cost = ptr(), wintypes.DWORD()
+        ole.CoCreateInstance(ids[0], None, 23, ids[1], ctypes.byref(obj))
+        methods = ctypes.cast(ctypes.cast(obj, ctypes.POINTER(ptr))[0], ctypes.POINTER(ptr))
+        try:
+            ctypes.WINFUNCTYPE(ctypes.HRESULT, ptr, ctypes.POINTER(wintypes.DWORD), ptr)(methods[3])(obj, ctypes.byref(cost), None)
+        finally:
+            ctypes.WINFUNCTYPE(wintypes.ULONG, ptr)(methods[2])(obj)        # Release
+        return cost.value
+    finally:
+        ole.CoUninitialize()
+
+
 def metered():
     """Connexion limitée selon Windows (forfait mobile, partage de connexion, réglage « Connexion limitée »)."""
     if not IS_WIN:
         return False
-    ps = ("[void][Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime];"
-          "$p=[Windows.Networking.Connectivity.NetworkInformation]::GetInternetConnectionProfile();"
-          "if($p){$c=$p.GetConnectionCost(); [string]$c.NetworkCostType + '|' + [string]$c.Roaming}")
     try:
-        from .winsys import run_text
-        _, out = run_text(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], timeout=15)
-        out = out.strip().splitlines()[-1] if out.strip() else ""
-        cost, _, roaming = out.partition("|")
-        return cost in ("Fixed", "Variable") or roaming == "True"
-    except Exception:
+        return bool(_cost() & (0x2 | 0x4 | 0x40000))            # forfait fixe, forfait à l'usage, itinérance
+    except OSError:
         return False
 
 
@@ -139,7 +152,7 @@ class NetworkMonitor:
                       "reason": "démarrage"}
         self.stop_evt = threading.Event()
         self.wake = threading.Event()
-        self._metered_at = 0
+        self._answered = None           # dernière réponse d'Internet (horloge monotone)
         netfetch.OFFLINE = True
         settings.data["offline"] = True
 
@@ -154,12 +167,15 @@ class NetworkMonitor:
         elif mode == "any" and not (wifi or any_connection()):
             st.update(online=False, reason="aucune connexion")
         else:
-            st["internet"] = internet_ok()
+            # même réseau et Internet a répondu il y a moins de deux minutes : inutile de le déranger à nouveau
+            same = self.state["online"] and (wifi, ssid) == (self.state["wifi"], self.state["ssid"])
+            if not (same and self._answered and time.monotonic() - self._answered < 120):
+                self._answered = time.monotonic() if internet_ok() else None
+            st["internet"] = self._answered is not None
             if not st["internet"]:
                 st.update(online=False, reason=f"{'Wi-Fi « ' + ssid + ' »' if ssid else 'connexion'} sans accès Internet")
             else:
-                if time.time() - self._metered_at > 300 or not self.state.get("online"):
-                    st["metered"] = metered(); self._metered_at = time.time()
+                st["metered"] = metered()
                 where = f"Wi-Fi « {ssid} »" if wifi and ssid else ("Wi-Fi" if wifi else "réseau filaire")
                 st.update(online=True, reason=where + (" (connexion limitée)" if st["metered"] else ""))
         return st
@@ -184,6 +200,7 @@ class NetworkMonitor:
 
     def refresh(self):
         """Réévaluation immédiate (après un changement de réglage)."""
+        self._answered = None
         self.wake.set()
 
     def start(self):

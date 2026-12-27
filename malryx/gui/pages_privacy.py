@@ -1,24 +1,45 @@
 """Page Confidentialité : traces de navigation, télémétrie et publicités, webcam/micro, destructeur de fichiers."""
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor
-from PySide6.QtWidgets import (QCheckBox, QFileDialog, QGridLayout, QHBoxLayout, QListWidget, QListWidgetItem, QSpinBox,
+from PySide6.QtWidgets import (QCheckBox, QFileDialog, QHBoxLayout, QListWidget, QListWidgetItem, QSpinBox,
                                QTabWidget, QVBoxLayout, QWidget)
 
-from .. import cleaner, privacy, winsys
-from .common import Page, btn, confirm, fmt_date, info, offer_admin
+from .. import cleaner, elevate, privacy, winsys
+from ..settings import norm
+from .common import Page, btn, confirm, fmt_date, info, scrolled
 from .theme import C, icon
-from .widgets import Card, SelectAll, SettingRow, Table, Toggle, icon_label, label
+from .widgets import Card, Hint, SelectAll, SettingRow, Table, Toggle, icon_label, label
 from .workers import FuncWorker, TaskWorker, busy
 
 H = cleaner.human
 KINDS = ["Historique", "Cache", "Sessions", "Cookies"]
 
 
+class DropList(QListWidget):
+    """Liste où l'on peut glisser des fichiers et des dossiers depuis l'Explorateur."""
+    dropped = Signal(list)
+
+    def __init__(self):
+        super().__init__()
+        self.setAcceptDrops(True)
+        self.setSelectionMode(QListWidget.ExtendedSelection)
+
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasUrls():
+            e.acceptProposedAction()
+    dragMoveEvent = dragEnterEvent
+
+    def dropEvent(self, e):
+        e.setDropAction(Qt.CopyAction); e.accept()          # jamais « déplacer » : l'Explorateur supprimerait l'original
+        self.dropped.emit([u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()])
+
+
 class PrivacyPage(Page):
     def __init__(self, app):
-        super().__init__(app, "Confidentialité", "Effacez vos traces et reprenez le contrôle de vos données", scroll=False)
+        super().__init__(app, "Confidentialité", "Effacez vos traces et reprenez le contrôle de vos données")
+        self.t_said = ""            # résultat du dernier nettoyage, gardé affiché après l'actualisation du tableau
         self.tabs = QTabWidget()
         self.tabs.addTab(self._traces(), "Navigation")
         self.tabs.addTab(self._telemetry(), "Télémétrie et publicités")
@@ -50,10 +71,12 @@ class PrivacyPage(Page):
                 cb.toggled.connect(lambda val: self.app.settings.__setitem__("traces_cookies", val))
             self.t_kinds[k] = cb; top.addWidget(cb)
         v.addLayout(top)
-        self.t_table = Table(["", "Navigateur", "Historique", "Cache", "Sessions", "Cookies", "État"], stretch_col=1)
+        self.t_table = Table(["", "Navigateur", "Historique", "Cache", "Sessions", "Cookies", "État"], stretch_col=1,
+                             hint="Recherche des navigateurs…")
         top.addWidget(btn("Actualiser", "refresh", slot=lambda: self._load_traces()))
         top.addWidget(SelectAll(self.t_table))
-        top.addWidget(btn("  Effacer", "trash", "Primary", slot=self._clean_traces))
+        self.t_go = btn("  Effacer", "trash", "Primary", slot=self._clean_traces)
+        top.addWidget(self.t_go)
         self.t_table.setColumnWidth(0, 34)
         v.addWidget(self.t_table, 1)
         v.addWidget(label("Les mots de passe enregistrés et les favoris ne sont jamais supprimés.", muted=True))
@@ -65,6 +88,7 @@ class PrivacyPage(Page):
         self._tw = FuncWorker(privacy.browser_traces); self._tw.result.connect(self._traces_loaded); self._tw.start()
 
     def _traces_loaded(self, res):
+        self.t_table.hint.setText("" if isinstance(res, Exception) else "Aucun navigateur détecté.")
         if isinstance(res, Exception):
             self.t_info.setText(str(res)); return
         self.t_table.setRowCount(0)
@@ -73,12 +97,16 @@ class PrivacyPage(Page):
                                      ["Ouvert : à fermer" if b["running"] else "Fermé"], data=b)
             it = self.t_table.item(r, 0); it.setFlags(it.flags() | Qt.ItemIsUserCheckable); it.setCheckState(Qt.Checked)
             self.t_table.item(r, 6).setForeground(QColor(C["warn"] if b["running"] else C["ok"]))
-        self.t_info.setText(f"{len(res)} navigateur(s) détecté(s)." if res else "Aucun navigateur détecté.")
+        self.t_info.setText(self.t_said + (f"{len(res)} navigateur(s) détecté(s)." if res else "Aucun navigateur détecté."))
+        self.t_said = ""
 
     def _clean_traces(self):
         kinds = [k for k, cb in self.t_kinds.items() if cb.isChecked()]
         sel = [d for r, d in self.t_table.all_data() if self.t_table.item(r, 0).checkState() == Qt.Checked]
         if not kinds or not sel:
+            info(self, "Navigation", "Cochez au moins un navigateur et un type de traces."); return
+        if "Cookies" in kinds and not confirm(self, "Cookies", "Effacer les cookies vous déconnectera de vos sites (Gmail, Facebook…).\n"
+                                              "Continuer ?", "Effacer aussi les cookies"):
             return
         running = [b["browser"] for b in sel if b["running"]]
         if running and not confirm(self, "Navigateurs ouverts", f"Fermez d'abord : {', '.join(running)}.\n"
@@ -94,11 +122,17 @@ class PrivacyPage(Page):
                 except RuntimeError:
                     skipped.append(b["browser"])
             return freed, skipped
+        self.t_go.setEnabled(False)
         self._tw2 = TaskWorker(work); self._tw2.progress.connect(self.t_info.setText)
-        self._tw2.result.connect(lambda r: (self.t_info.setText(f"{H(r[0])} de traces effacées" +
-                                                                (f" · ignorés (ouverts) : {', '.join(r[1])}" if r[1] else ""))
-                                            if not isinstance(r, Exception) else self.t_info.setText(str(r)), self._load_traces()))
+        self._tw2.result.connect(self._traces_cleaned)
         self._tw2.start()
+
+    def _traces_cleaned(self, r):
+        self.t_go.setEnabled(True)
+        self.t_said = f"Échec : {r}. " if isinstance(r, Exception) else f"{H(r[0])} de traces effacées" + (
+            f" · ignorés (ouverts) : {', '.join(r[1])}" if r[1] else "") + ". "
+        self.app.log(f"Confidentialité : {self.t_said}")
+        self._load_traces()
 
     # ------------------------------------------------------------------ télémétrie
     def _telemetry(self):
@@ -106,8 +140,10 @@ class PrivacyPage(Page):
         top = QHBoxLayout()
         self.tl_info = label("Chaque réglage est réversible : Malryx sauvegarde la valeur d'origine.", muted=True, wrap=True)
         top.addWidget(self.tl_info, 1)
-        top.addWidget(btn("  Tout appliquer", "shield-check", "Primary", slot=lambda: self._tweak_all(True)))
-        top.addWidget(btn("Tout restaurer", "restore", slot=lambda: self._tweak_all(False)))
+        self.tl_btns = [btn("  Tout appliquer", "shield-check", "Primary", slot=lambda: self._tweak_all(True)),
+                        btn("Tout restaurer", "restore", slot=lambda: self._tweak_all(False))]
+        for b in self.tl_btns:
+            top.addWidget(b)
         v.addLayout(top)
         self.tl_card = Card(spacing=0)
         self.tl_rows = {}
@@ -118,40 +154,46 @@ class PrivacyPage(Page):
             row = SettingRow(title + ("  (administrateur)" if admin else ""), desc, tg)
             self.tl_rows[tid] = tg
             self.tl_card.lay.addWidget(row)
-        from PySide6.QtWidgets import QScrollArea
-        sa = QScrollArea(); sa.setWidgetResizable(True); sa.setWidget(self.tl_card)
-        v.addWidget(sa, 1)
+        v.addWidget(scrolled(self.tl_card), 1)
         return w
 
     def _load_tweaks(self):
-        for t in privacy.tweak_states():
+        if busy(getattr(self, "_twk", None), self._load_tweaks):        # un changement est en cours : attendre son résultat
+            return
+        self.tweaks = privacy.tweak_states()
+        for t in self.tweaks:
             tg = self.tl_rows[t["id"]]
             tg.setChecked(t["applied"]); tg.setEnabled(t["available"])
-        n = sum(t["applied"] for t in privacy.tweak_states())
-        self.tl_info.setText(f"{n}/{len(privacy.TWEAKS)} protections actives. Chaque réglage est réversible : "
-                             "Malryx sauvegarde la valeur d'origine." + ("" if winsys.is_admin() else
-                             " Pour les réglages « administrateur », Malryx proposera de se relancer avec ces droits."))
+        for b in self.tl_btns:
+            b.setEnabled(any(t["available"] for t in self.tweaks))
+        self.tl_info.setText(f"{sum(t['applied'] for t in self.tweaks)}/{len(self.tweaks)} protections actives. Chaque réglage est "
+                             "réversible : Malryx sauvegarde la valeur d'origine." + ("" if winsys.is_admin() else
+                             " Pour les réglages « administrateur », Windows vous demandera l'autorisation."))
 
     def _tweak(self, tid, val):
-        if not winsys.is_admin() and any(t["id"] == tid and t["admin"] for t in privacy.tweak_states()):
-            self.tl_rows[tid].setChecked(not val)
-            offer_admin(self, "Confidentialité", "Ce réglage concerne tout le PC : il nécessite les droits administrateur.")
-            return
-        try:
-            privacy.apply_tweak(tid, val)
-            self.app.log(f"Confidentialité : {tid} {'appliqué' if val else 'restauré'}")
-        except (OSError, ImportError) as e:
-            info(self, "Confidentialité", f"Impossible de modifier ce réglage : {e}")
-        self._load_tweaks()
+        self._apply_tweaks([tid], val)
 
     def _tweak_all(self, val):
-        for t in privacy.tweak_states():
-            if t["available"] and t["applied"] != val and (winsys.is_admin() or not t["admin"]):
-                try:
-                    privacy.apply_tweak(t["id"], val)
-                except OSError:
-                    continue
-        self._load_tweaks()
+        ids = [t["id"] for t in self.tweaks if t["available"] and t["applied"] != val]
+        if ids:
+            self._apply_tweaks(ids, val)
+
+    def _apply_tweaks(self, ids, val):
+        for w in (*self.tl_btns, *self.tl_rows.values()):
+            w.setEnabled(False)
+
+        def done(failed):
+            self._load_tweaks()
+            if isinstance(failed, Exception):
+                info(self, "Confidentialité", f"Impossible de modifier ces réglages : {failed}"); return
+            self.app.log(f"Confidentialité : {len(ids) - len(failed)} réglage(s) {'appliqué(s)' if val else 'restauré(s)'}")
+            if failed:
+                titles = {t["id"]: t["title"] for t in self.tweaks}
+                info(self, "Confidentialité", f"{len(failed)} réglage(s) non modifié(s) :\n" +
+                     "\n".join(f"• {titles[tid]} : {why}" for tid, why in failed.items()))
+        self._twk = TaskWorker(privacy.apply_tweaks, ids, val)
+        self._twk.progress.connect(self.tl_info.setText)
+        self._twk.result.connect(done); self._twk.start()
 
     # ------------------------------------------------------------------ webcam / micro
     def _devices(self):
@@ -163,13 +205,14 @@ class PrivacyPage(Page):
                                    "Malryx vous prévient dès qu'une application allume la caméra ou le micro.", tg))
         v.addWidget(c)
         hh = QHBoxLayout(); hh.setSpacing(16)
-        self.cam = Table(["Application", "Dernière utilisation", "État"], stretch_col=0)
-        self.mic = Table(["Application", "Dernière utilisation", "État"], stretch_col=0)
+        none = "Aucune application ne s'en est servie." if winsys.IS_WIN else "Disponible sous Windows."
+        self.cam = Table(["Application", "Dernière utilisation", "État"], stretch_col=0, hint=none)
+        self.mic = Table(["Application", "Dernière utilisation", "État"], stretch_col=0, hint=none)
         for title, t in (("Webcam", self.cam), ("Microphone", self.mic)):
             cc = Card()
             r = QHBoxLayout(); r.addWidget(icon_label("eye" if title == "Webcam" else "pulse", C["accent"], 20))
             r.addWidget(label(title, "Section")); r.addStretch()
-            r.addWidget(btn("Autoriser sans alerte", slot=lambda _=False, tb=t: self._allow(tb)))
+            r.addWidget(btn("Avec / sans alerte", slot=lambda _=False, tb=t: self._allow(tb)))
             cc.lay.addLayout(r); cc.lay.addWidget(t)
             hh.addWidget(cc, 1)
         v.addLayout(hh, 1)
@@ -184,21 +227,26 @@ class PrivacyPage(Page):
     def _load_devices(self):
         allowed = {x.lower() for x in self.app.settings["camera_allowed"]}
         for dev, t in (("webcam", self.cam), ("microphone", self.mic)):
-            t.setRowCount(0)
             items = privacy.device_access(dev)
-            for a in items:
-                state = "EN COURS" if a["in_use"] else ("autorisé" if a["name"].lower() in allowed else "")
-                r = t.add_row([a["app"], fmt_date(a["last"].isoformat()) if a["last"] else "—", state], data=a)
+            t.refill([([a["app"], fmt_date(a["last"].isoformat()) if a["last"] else "—",
+                        " · ".join(filter(None, ("EN COURS" if a["in_use"] else "", "sans alerte" if a["name"].lower() in allowed else "")))], a)
+                      for a in items], key=lambda a: a["app"])
+            for r, a in enumerate(items):
                 if a["in_use"]:
                     t.item(r, 2).setForeground(QColor(C["bad"]))
-            if not items:
-                t.add_row(["Aucun accès enregistré" if winsys.IS_WIN else "Disponible sous Windows", "", ""])
 
     def _allow(self, table):
-        names = [d["name"] for _, d in table.selected_data() if d]
-        if names:
-            self.app.settings["camera_allowed"] = list(dict.fromkeys(self.app.settings["camera_allowed"] + names))
-            self._load_devices()
+        names = [d["name"] for _, d in table.selected_data()]
+        if not names:
+            info(self, "Webcam et micro", "Cliquez d'abord sur une application."); return
+        have = self.app.settings["camera_allowed"]
+        low = {x.lower() for x in have}
+        if all(n.lower() in low for n in names):        # déjà autorisées : l'alerte est rétablie
+            gone = {n.lower() for n in names}
+            self.app.settings["camera_allowed"] = [x for x in have if x.lower() not in gone]
+        else:
+            self.app.settings["camera_allowed"] = have + [n for n in names if n.lower() not in low]
+        self._load_devices()
 
     # ------------------------------------------------------------------ destructeur
     def _shredder(self):
@@ -212,7 +260,8 @@ class PrivacyPage(Page):
         top.addWidget(btn("Ajouter un dossier", "folder", slot=self._sh_dir))
         top.addWidget(btn("Retirer", "minus", slot=lambda: [self.sh_list.takeItem(self.sh_list.row(i)) for i in self.sh_list.selectedItems()]))
         v.addLayout(top)
-        self.sh_list = QListWidget(); self.sh_list.setAcceptDrops(True)
+        self.sh_list = DropList(); self.sh_list.dropped.connect(self._sh_add)
+        Hint(self.sh_list, "Glissez ici les fichiers ou les dossiers à détruire, ou choisissez-les avec les boutons ci-dessus.")
         v.addWidget(self.sh_list, 1)
         bot = QHBoxLayout()
         bot.addWidget(label("Passes d'écrasement :", muted=True))
@@ -220,42 +269,55 @@ class PrivacyPage(Page):
         self.sh_pass.valueChanged.connect(lambda val: self.app.settings.__setitem__("shred_passes", val))
         bot.addWidget(self.sh_pass); bot.addStretch()
         self.sh_info = label("", muted=True); bot.addWidget(self.sh_info)
-        bot.addWidget(btn("  Détruire définitivement", "trash", "Danger", slot=self._shred))
+        self.sh_go = btn("  Détruire définitivement", "trash", "Danger", slot=self._shred)
+        bot.addWidget(self.sh_go)
         v.addLayout(bot)
         return w
 
     def _sh_add(self, paths):
+        here = {norm(self.sh_list.item(i).text()) for i in range(self.sh_list.count())}
+        paths = [str(Path(p)) for p in paths if p and norm(p) not in here]
+        refused = [p for p in paths if elevate.forbidden(p)]
         for p in paths:
-            if p:
+            if p not in refused:
                 self.sh_list.addItem(QListWidgetItem(icon("folder" if Path(p).is_dir() else "list", C["muted"], 16), p))
-        if paths:
-            self._sw = FuncWorker(privacy.is_ssd, paths[0])
+        if refused:
+            info(self, "Destructeur", "Malryx refuse de détruire un dossier essentiel (disque entier, Windows, dossier personnel) :\n" +
+                 "\n".join(f"• {p}" for p in refused[:5]))
+        if len(paths) > len(refused):
+            self._sw = FuncWorker(privacy.is_ssd, next(p for p in paths if p not in refused))
             self._sw.result.connect(lambda ssd: self.sh_warn.setText(
                 "⚠ Ce fichier est sur un SSD : à cause de la gestion interne des SSD (wear leveling), une copie peut subsister "
                 "physiquement. Pour une confidentialité totale sur SSD, utilisez le chiffrement BitLocker." if ssd is True else ""))
             self._sw.start()
 
     def _sh_files(self):
-        fs, _ = QFileDialog.getOpenFileNames(self, "Fichiers à détruire")
-        self._sh_add(fs)
+        self._sh_add(QFileDialog.getOpenFileNames(self, "Fichiers à détruire")[0])
 
     def _sh_dir(self):
         self._sh_add([QFileDialog.getExistingDirectory(self, "Dossier à détruire")])
 
     def _shred(self):
         paths = [self.sh_list.item(i).text() for i in range(self.sh_list.count())]
-        if not paths or not confirm(self, "Destructeur", f"Détruire définitivement {len(paths)} élément(s) ?\n"
-                                    "Cette action est IRRÉVERSIBLE.", "Détruire", True):
+        if not paths:
+            info(self, "Destructeur", "Ajoutez d'abord des fichiers ou un dossier (vous pouvez aussi les glisser dans la liste)."); return
+        names = "\n".join(f"• {p}" for p in paths[:6]) + (f"\n… et {len(paths) - 6} autre(s)" if len(paths) > 6 else "")
+        if not confirm(self, "Destructeur", f"Détruire définitivement {len(paths)} élément(s), avec tout leur contenu ?\n\n{names}\n\n"
+                       "Cette action est IRRÉVERSIBLE.", "Détruire", True):
             return
+        self.sh_go.setEnabled(False)
         self._shw = TaskWorker(privacy.shred_all, paths, self.sh_pass.value())
         self._shw.progress.connect(self.sh_info.setText)
         self._shw.result.connect(self._shredded); self._shw.start()
 
     def _shredded(self, r):
+        self.sh_go.setEnabled(True)
         if isinstance(r, Exception):
             info(self, "Destructeur", str(r)); return
         done, errors = r
-        self.sh_list.clear()
+        for i in reversed(range(self.sh_list.count())):         # ce qui reste sur le disque reste dans la liste
+            if not Path(self.sh_list.item(i).text()).exists():
+                self.sh_list.takeItem(i)
         self.sh_info.setText(f"{done} fichier(s) détruit(s)")
         self.app.log(f"Destructeur : {done} fichier(s) détruit(s)")
         if errors:

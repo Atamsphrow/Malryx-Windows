@@ -13,6 +13,7 @@ import os
 import secrets
 import stat
 import struct
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -21,20 +22,31 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from . import elevate
 from .paths import IS_WIN, data_dir, is_own_executable
+from .settings import norm
 
 QDIR = data_dir("quarantaine")
 MAGIC = b"MLRXQ2\x00\x00"
 CHUNK = 4 * 1024 * 1024
 LEGACY_XOR_KEY = 0x5A
 
-PROTECTED = ("c:\\windows\\system32\\", "c:\\windows\\syswow64\\", "c:\\windows\\winsxs\\",
-             "c:\\windows\\explorer.exe", "c:\\windows\\servicing\\", "/usr/bin/", "/bin/", "/usr/sbin/", "/sbin/", "/usr/lib/")
+PROTECTED = tuple({w.lower().rstrip("\\") + d for w in ("c:\\windows", os.environ.get("SystemRoot") or "c:\\windows")
+                   for d in ("\\system32\\", "\\syswow64\\", "\\winsxs\\", "\\explorer.exe", "\\servicing\\")}) + \
+            ("/usr/bin/", "/bin/", "/usr/sbin/", "/sbin/", "/usr/lib/")
 
 
 def is_protected(path):
     """Fichiers système vitaux : jamais déplacés (un faux positif rendrait Windows inutilisable)."""
     p = os.path.normcase(os.path.abspath(str(path)))
     return p.lower().startswith(PROTECTED)
+
+
+def check(path):
+    """Refuse les fichiers vitaux. À appeler AVANT d'arrêter le programme : l'arrêter puis refuser de le déplacer ne
+    servirait qu'à faire planter Windows ou à couper la protection."""
+    if is_protected(path):
+        raise PermissionError("fichier système protégé : il n'est pas déplacé (analyse manuelle recommandée)")
+    if is_own_executable(path):
+        raise PermissionError("composant de Malryx : il n'est pas déplacé")
 
 
 def explain(e):
@@ -87,24 +99,38 @@ def _dpapi(data, protect):
 
 
 _KEY = None
+_KEY_LOCK = threading.Lock()
 
 
-def _key():
+def _key(create=False):
+    """create : seulement pour une nouvelle mise en quarantaine. Une clé devenue illisible (mot de passe Windows réinitialisé,
+    fichier abîmé) est alors mise de côté et remplacée : sinon plus rien ne pourrait être isolé."""
     global _KEY
-    if _KEY:
+    with _KEY_LOCK:                 # deux fils créant chacun leur clé rendraient un élément illisible
+        if _KEY:
+            return _KEY
+        kf = data_dir("quarantaine.key")
+        if kf.exists():
+            try:
+                raw = kf.read_bytes()
+                key = _dpapi(raw, False) if IS_WIN else raw
+                if len(key) != 32:
+                    raise OSError("clé de quarantaine abîmée")
+                _KEY = key
+                return _KEY
+            except OSError:
+                if not create:
+                    raise OSError("clé de quarantaine illisible : la session Windows a changé depuis la mise en quarantaine")
+                os.replace(kf, f"{kf}.illisible-{datetime.now():%Y%m%d-%H%M%S}")
+        elif not create:
+            raise OSError("clé de quarantaine introuvable")
+        key, tmp = secrets.token_bytes(32), Path(f"{kf}.tmp")
+        tmp.write_bytes(_dpapi(key, True) if IS_WIN else key)
+        if not IS_WIN:
+            os.chmod(tmp, 0o600)
+        os.replace(tmp, kf)
+        _KEY = key
         return _KEY
-    kf = data_dir("quarantaine.key")
-    if kf.exists():
-        raw = kf.read_bytes()
-        _KEY = _dpapi(raw, False) if IS_WIN else raw
-    else:
-        _KEY = secrets.token_bytes(32)
-        if IS_WIN:
-            kf.write_bytes(_dpapi(_KEY, True))
-        else:
-            kf.write_bytes(_KEY)
-            os.chmod(kf, 0o600)
-    return _KEY
 
 
 # ---------------------------------------------------------------------------- chiffrement
@@ -113,21 +139,24 @@ def _aad(sha, idx, last):
 
 
 def _encrypt_file(src, dst, sha):
-    aes = AESGCM(_key())
+    """Lit jusqu'à la vraie fin du fichier, même s'il change de taille entre-temps, et ne remplace `dst` qu'une fois complet."""
+    aes = AESGCM(_key(create=True))
     base = secrets.token_bytes(8)
-    size = os.path.getsize(src)
-    with open(src, "rb") as fi, open(dst, "wb") as fo:
-        fo.write(MAGIC + base)
-        idx, done = 0, 0
-        while True:
-            chunk = fi.read(CHUNK)
-            done += len(chunk)
-            last = done >= size
-            ct = aes.encrypt(base + struct.pack(">I", idx), chunk, _aad(sha, idx, last))
-            fo.write(struct.pack(">I", len(ct)) + ct)
-            idx += 1
-            if last:
-                break
+    tmp = Path(f"{dst}.tmp")
+    try:
+        with open(src, "rb") as fi, open(tmp, "wb") as fo:
+            fo.write(MAGIC + base)
+            idx, chunk = 0, fi.read(CHUNK)
+            while True:
+                following = fi.read(CHUNK)
+                ct = aes.encrypt(base + struct.pack(">I", idx), chunk, _aad(sha, idx, not following))
+                fo.write(struct.pack(">I", len(ct)) + ct)
+                if not following:
+                    break
+                idx, chunk = idx + 1, following
+        os.replace(tmp, dst)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _decrypt_file(src, dst, sha):
@@ -169,10 +198,7 @@ def quarantine(path, result, defer=None):
     la copie chiffrée est gardée et l'élément y est ajouté : l'appelant termine en administrateur (voir treat.py)."""
     QDIR.mkdir(exist_ok=True)
     path = Path(path)
-    if is_protected(path):
-        raise PermissionError("fichier système protégé : il n'est pas déplacé (analyse manuelle recommandée)")
-    if is_own_executable(path):
-        raise PermissionError("composant de Malryx : il n'est pas déplacé")
+    check(path)
     sha = result.get("sha256")
     if not sha:
         h = hashlib.sha256()
@@ -181,13 +207,15 @@ def quarantine(path, result, defer=None):
                 h.update(c)
         sha = h.hexdigest()
     dest, meta_p = QDIR / f"{sha}.qtn", QDIR / f"{sha}.json"
-    # le même fichier peut déjà être en quarantaine (deux copies identiques) : un échec ne doit pas effacer cet élément
+    # le même fichier peut déjà être en quarantaine (deux copies identiques) : un échec ne doit pas effacer cet élément,
+    # et chaque emplacement est retenu pour pouvoir remettre les deux copies à leur place
     before = meta_p.read_text(encoding="utf-8") if meta_p.exists() and dest.exists() else None
+    others = [p for p in _places(_meta(sha)) if norm(p) != norm(path)][:50] if before else []
     size = path.stat().st_size
     _encrypt_file(path, dest, sha)
-    meta = {"original": str(path), "sha256": sha, "reasons": result.get("reasons"), "threat": result.get("threat"),
-            "size": size, "format": "AES-256-GCM", "date": datetime.now().isoformat(timespec="seconds")}
-    meta_p.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+    _write_meta(sha, {"original": str(path), "others": others, "sha256": sha, "reasons": result.get("reasons"),
+                      "threat": result.get("threat"), "size": size, "format": "AES-256-GCM",
+                      "date": datetime.now().isoformat(timespec="seconds")})
     try:
         _remove(path)
     except OSError:
@@ -198,6 +226,28 @@ def quarantine(path, result, defer=None):
         discard(waiting)
         raise
     return dest
+
+
+def _write_meta(sha, meta):
+    p = QDIR / f"{sha}.json"
+    tmp = Path(f"{p}.tmp")
+    tmp.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def _meta(sha):
+    """Fiche de l'élément ; vide si elle est abîmée."""
+    try:
+        m = json.loads((QDIR / f"{sha}.json").read_text(encoding="utf-8"))
+        return m if isinstance(m, dict) else {}
+    except ValueError:
+        return {}
+
+
+def _places(meta):
+    """Emplacements d'origine encore à restaurer."""
+    others = meta.get("others")
+    return [p for p in (meta.get("original"), *(others if isinstance(others, list) else [])) if p and isinstance(p, str)]
 
 
 def discard(waiting):
@@ -215,38 +265,77 @@ def list_items():
     for p in sorted(QDIR.glob("*.json")):
         try:
             m = json.loads(p.read_text(encoding="utf-8"))
+        except (ValueError, OSError):
+            continue
+        if isinstance(m, dict) and m.get("sha256") and m.get("original"):
             m.setdefault("format", "XOR (ancien)")
             items.append(m)
-        except ValueError:
-            continue
-    return sorted(items, key=lambda m: m.get("date", ""), reverse=True)
+    return sorted(items, key=lambda m: m.get("date") or "", reverse=True)
 
 
-def _target(sha):
-    orig = Path(json.loads((QDIR / f"{sha}.json").read_text(encoding="utf-8"))["original"])
+def count():
+    return sum(1 for _ in QDIR.glob("*.json"))
+
+
+def _free(orig):
+    """Chemin libre : ne jamais écraser un fichier présent, même restauré auparavant."""
+    orig = Path(orig)
     free, n = orig, 1
-    while free.exists():        # ne jamais écraser un fichier présent, même restauré auparavant
+    while os.path.lexists(free):
         free = orig.with_name(orig.stem + "_restauré" + (f"_{n}" if n > 1 else "") + orig.suffix)
         n += 1
     return free
 
 
-def restore(sha):
-    orig = _target(sha)
-    orig.parent.mkdir(parents=True, exist_ok=True)
-    _decrypt_file(QDIR / f"{sha}.qtn", orig, sha)
-    delete(sha)
-    return orig
+def _todo(sha, folder=None):
+    """[(emplacement d'origine, destination)]. Dans un dossier choisi par l'utilisateur, une seule copie suffit."""
+    places = _places(_meta(sha))
+    if not places:
+        raise ValueError("fiche de quarantaine abîmée : emplacement d'origine inconnu")
+    if folder:
+        name = places[0].replace("\\", "/").rsplit("/", 1)[-1]
+        return [(places[0], _free(Path(folder) / name))]
+    return [(p, _free(p)) for p in places]
 
 
-def restore_many(shas, progress=None):
+def _placed(sha, place, last=False):
+    """L'emplacement `place` est servi : l'élément quitte la quarantaine quand il n'en reste plus (ou si last)."""
+    meta = _meta(sha)
+    left = [] if last else [p for p in _places(meta) if p != place]
+    if left:
+        meta["original"], meta["others"] = left[0], left[1:]
+        _write_meta(sha, meta)
+    else:
+        delete(sha)
+
+
+def restore(sha, settings=None, folder=None):
+    """Remet le fichier à sa place, ou à toutes ses places si des copies identiques avaient été isolées. Renvoie la première.
+    settings : le fichier est ajouté à la liste autorisée AVANT d'être écrit, sinon la protection en temps réel le
+    remettrait aussitôt en quarantaine. folder : dossier de remplacement (clé USB absente, dossier supprimé…)."""
+    first = None
+    for place, dst in _todo(sha, folder):
+        added = settings.allow([dst]) if settings else []
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            _decrypt_file(QDIR / f"{sha}.qtn", dst, sha)
+        except BaseException:
+            if added:
+                settings.disallow(added)
+            raise
+        first = first or dst
+        _placed(sha, place, last=bool(folder))
+    return first
+
+
+def restore_many(shas, progress=None, settings=None, folder=None):
     """Restaure un lot ; une seule demande d'autorisation si des dossiers sont protégés. Renvoie [(sha, chemin ou None, raison)]."""
     res, waiting = {}, []
     for i, sha in enumerate(shas):
         if progress:
             progress(f"Restauration {i + 1}/{len(shas)}…")
         try:
-            res[sha] = (restore(sha), None)
+            res[sha] = (restore(sha, settings, folder), None)
         except PermissionError as e:
             if elevate.available():
                 waiting.append(sha)
@@ -257,29 +346,37 @@ def restore_many(shas, progress=None):
     if waiting:
         if progress:
             progress("Autorisation administrateur demandée par Windows…")
-        jobs, reason = [], "accès refusé, même en administrateur"
+        jobs, tmps, reason, added = [], [], "accès refusé, même en administrateur", []
         try:
             for sha in waiting:
                 tmp = data_dir("elevation") / f"{secrets.token_hex(8)}.bin"
+                tmps.append(tmp)
                 _decrypt_file(QDIR / f"{sha}.qtn", tmp, sha)
                 h = hashlib.sha256()
                 with open(tmp, "rb") as f:
                     for c in iter(lambda: f.read(1 << 20), b""):
                         h.update(c)
-                jobs.append({"sha": sha, "src": str(tmp), "dst": str(_target(sha)), "sha256": h.hexdigest()})
+                for place, dst in _todo(sha, folder):
+                    jobs.append({"sha": sha, "place": place, "src": str(tmp), "dst": str(dst), "sha256": h.hexdigest()})
+            added = settings.allow([j["dst"] for j in jobs]) if settings else []
             elevate.run("place", files=[{k: j[k] for k in ("src", "dst", "sha256")} for j in jobs])
         except elevate.Cancelled:
             reason = "autorisation administrateur refusée"
         except (OSError, ValueError) as e:
             reason = explain(e)
         finally:
-            for j in jobs:
-                Path(j["src"]).unlink(missing_ok=True)
-        placed = {j["sha"]: Path(j["dst"]) for j in jobs if os.path.exists(j["dst"])}
+            for t in tmps:
+                t.unlink(missing_ok=True)
+        ok = [j for j in jobs if os.path.exists(j["dst"])]
+        if added:
+            gone = {j["dst"] for j in jobs} - {j["dst"] for j in ok}
+            settings.disallow([a for a in added if a in gone])
+        for j in ok:
+            _placed(j["sha"], j["place"], last=bool(folder))
         for sha in waiting:
-            if sha in placed:
-                delete(sha)
-            res[sha] = (placed.get(sha), None if sha in placed else reason)
+            mine = [j for j in jobs if j["sha"] == sha]
+            good = [j for j in ok if j["sha"] == sha]
+            res[sha] = (Path(good[0]["dst"]), None) if mine and len(good) == len(mine) else (None, reason)
     return [(s, *res[s]) for s in shas]
 
 

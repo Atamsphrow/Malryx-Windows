@@ -55,7 +55,11 @@ Root: HKCU; Subkey: "Software\Classes\*\shell\Malryx"; ValueType: string; ValueN
 Root: HKCU; Subkey: "Software\Classes\*\shell\Malryx"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\Malryx.exe"; Tasks: contextmenu
 Root: HKCU; Subkey: "Software\Classes\*\shell\Malryx\command"; ValueType: string; ValueData: """{app}\Malryx.exe"" --scan ""%1"""; Tasks: contextmenu
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\Malryx"; ValueType: string; ValueName: "MUIVerb"; ValueData: "Analyser avec Malryx"; Tasks: contextmenu; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\Malryx"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\Malryx.exe"; Tasks: contextmenu
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\Malryx\command"; ValueType: string; ValueData: """{app}\Malryx.exe"" --scan ""%1"""; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Drive\shell\Malryx"; ValueType: string; ValueName: "MUIVerb"; ValueData: "Analyser avec Malryx"; Tasks: contextmenu; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Drive\shell\Malryx"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\Malryx.exe"; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Drive\shell\Malryx\command"; ValueType: string; ValueData: """{app}\Malryx.exe"" --scan ""%1"""; Tasks: contextmenu
 
 [Run]
 Filename: "{app}\Malryx.exe"; Description: "Lancer Malryx"; Flags: nowait postinstall skipifsilent

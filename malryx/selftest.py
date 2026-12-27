@@ -418,8 +418,8 @@ def diagnostic(dest=None, open_report=True):
     if dest:
         out = Path(dest)
     else:
-        desktop = Path(os.environ.get("USERPROFILE", Path.home())) / "Desktop"
-        folder = desktop if desktop.exists() else data_dir("journaux")
+        from . import winsys
+        folder = (winsys.user_dirs(("Desktop",)) or [data_dir("journaux")])[0]      # le vrai Bureau, même déplacé par OneDrive
         out = folder / f"Malryx-diagnostic-{_dt.datetime.now():%Y%m%d-%H%M}.txt"
     out.write_text(text, encoding="utf-8-sig")
     if open_report and IS_WIN:

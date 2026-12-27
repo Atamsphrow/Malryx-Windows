@@ -1,11 +1,13 @@
 """Confidentialité : traces de navigation, télémétrie et publicités Windows, accès webcam/micro,
 destructeur de fichiers."""
+import contextlib
 import json
 import os
 import secrets
+import shutil
+import sqlite3
 import subprocess
 import threading
-import time
 from datetime import datetime
 from pathlib import Path
 
@@ -20,22 +22,27 @@ except ImportError:
 
 
 # ---------------------------------------------------------------------------- navigateurs
-def _chromium(name, base, exe):
-    return {"name": name, "base": Path(base), "exe": exe, "kind": "chromium"}
+def _browser(name, exe, base, cache=None, kind="chromium"):
+    """cache : Opera et Firefox rangent leur cache dans un autre dossier que le reste du profil."""
+    return {"name": name, "exe": exe, "base": Path(base), "cache": Path(cache or base), "kind": kind}
 
 
 def browsers():
     la, ra = Path(os.environ.get("LOCALAPPDATA", "")), Path(os.environ.get("APPDATA", ""))
-    if not IS_WIN:
-        la = Path.home() / ".config"
-    lst = [
-        _chromium("Google Chrome", la / r"Google\Chrome\User Data" if IS_WIN else la / "google-chrome", "chrome.exe"),
-        _chromium("Microsoft Edge", la / r"Microsoft\Edge\User Data" if IS_WIN else la / "microsoft-edge", "msedge.exe"),
-        _chromium("Brave", la / r"BraveSoftware\Brave-Browser\User Data", "brave.exe"),
-        _chromium("Opera", ra / r"Opera Software\Opera Stable", "opera.exe"),
-        {"name": "Mozilla Firefox", "base": ra / r"Mozilla\Firefox\Profiles" if IS_WIN else Path.home() / ".mozilla/firefox",
-         "exe": "firefox.exe", "kind": "firefox"},
-    ]
+    if IS_WIN:
+        lst = [
+            _browser("Google Chrome", "chrome.exe", la / "Google/Chrome/User Data"),
+            _browser("Microsoft Edge", "msedge.exe", la / "Microsoft/Edge/User Data"),
+            _browser("Brave", "brave.exe", la / "BraveSoftware/Brave-Browser/User Data"),
+            _browser("Vivaldi", "vivaldi.exe", la / "Vivaldi/User Data"),
+            _browser("Opera", "opera.exe", ra / "Opera Software/Opera Stable", la / "Opera Software/Opera Stable"),
+            _browser("Opera GX", "opera.exe", ra / "Opera Software/Opera GX Stable", la / "Opera Software/Opera GX Stable"),
+            _browser("Mozilla Firefox", "firefox.exe", ra / "Mozilla/Firefox/Profiles", la / "Mozilla/Firefox/Profiles", "firefox"),
+        ]
+    else:               # développement
+        home = Path.home()
+        lst = [_browser("Google Chrome", "chrome", home / ".config/google-chrome"),
+               _browser("Mozilla Firefox", "firefox", home / ".mozilla/firefox", home / ".cache/mozilla/firefox", "firefox")]
     return [b for b in lst if b["base"].exists()]
 
 
@@ -54,12 +61,19 @@ FIREFOX_HISTORY_SQL = ("DELETE FROM moz_historyvisits; DELETE FROM moz_places WH
                        "(SELECT fk FROM moz_bookmarks WHERE fk IS NOT NULL);")
 
 
-def _profiles(b):
+def _profiles(b, base):
+    """Dossiers des profils : Default, Profile 1… (Opera n'en a parfois qu'un : son dossier principal)."""
+    subs = [p for p in base.iterdir() if p.is_dir()] if base.is_dir() else []
     if b["kind"] == "firefox":
-        return [p for p in b["base"].iterdir() if p.is_dir()]
-    if b["name"] == "Opera":
-        return [b["base"]]
-    return [p for p in b["base"].iterdir() if p.is_dir() and (p.name == "Default" or p.name.startswith("Profile "))]
+        return subs
+    return ([base] if b["name"].startswith("Opera") else []) + \
+        [p for p in subs if p.name in ("Default", "Guest Profile") or p.name.startswith("Profile ")]
+
+
+def trace_paths(b, kind, names=None):
+    """Fichiers et dossiers présents d'une sorte de traces, dans tous les profils du navigateur."""
+    bases = {b["base"], b["cache"]} if kind == "Cache" else {b["base"]}
+    return [p / n for base in bases for p in _profiles(b, base) for n in names or TRACE_FILES[b["kind"]].get(kind, []) if (p / n).exists()]
 
 
 def _size(p):
@@ -84,16 +98,8 @@ def browser_running(b):
 def browser_traces():
     out = []
     for b in browsers():
-        entry = {"browser": b["name"], "running": browser_running(b), "items": {}}
-        for kind, names in TRACE_FILES[b["kind"]].items():
-            size = 0
-            for prof in _profiles(b):
-                for n in names:
-                    p = prof / n
-                    if p.exists():
-                        size += _size(p)
-            entry["items"][kind] = size
-        out.append(entry)
+        out.append({"browser": b["name"], "running": browser_running(b),
+                    "items": {kind: sum(map(_size, trace_paths(b, kind))) for kind in TRACE_FILES[b["kind"]]}})
     return out
 
 
@@ -104,30 +110,21 @@ def clean_browser(browser_name, kinds):
     if browser_running(b):
         raise RuntimeError(f"Fermez {browser_name} avant de nettoyer ses traces.")
     freed = 0
-    import shutil
-    for prof in _profiles(b):
-        for kind in kinds:
-            for n in TRACE_FILES[b["kind"]].get(kind, []):
-                p = prof / n
-                if not p.exists():
-                    continue
-                if b["kind"] == "firefox" and n == "places.sqlite":
-                    import sqlite3
-                    before = p.stat().st_size
-                    try:
-                        con = sqlite3.connect(str(p))
+    for kind in kinds:
+        for p in trace_paths(b, kind):
+            try:
+                before = _size(p)
+                if p.name == "places.sqlite":
+                    with contextlib.closing(sqlite3.connect(str(p))) as con:
                         con.executescript(FIREFOX_HISTORY_SQL)
-                        con.commit(); con.execute("VACUUM"); con.close()
-                        freed += max(0, before - p.stat().st_size)
-                    except sqlite3.Error:
-                        pass
+                        con.commit(); con.execute("VACUUM")
+                elif p.name.startswith("places.sqlite-"):       # journal : la base l'intègre elle-même
                     continue
-                try:
-                    s = _size(p)
+                else:
                     shutil.rmtree(p) if p.is_dir() else p.unlink()
-                    freed += s
-                except OSError:
-                    continue
+                freed += max(0, before - (_size(p) if p.exists() else 0))
+            except (OSError, sqlite3.Error):
+                continue
     return freed
 
 
@@ -195,40 +192,99 @@ def tweak_states():
     return out
 
 
-def apply_tweak(tid, enable=True):
-    """enable=True : réglage confidentiel ; False : restaure la valeur d'origine sauvegardée."""
+def _saved():
+    """Valeurs d'origine des réglages modifiés ; vide si le fichier est abîmé."""
+    try:
+        d = json.loads(BACKUP.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _tweak(tid):
+    return next(t for t in TWEAKS if t[0] == tid)
+
+
+def _current(tid):
+    _, _, _, hive, key, name, _, _ = _tweak(tid)
+    return _service_start(key) if hive == "SERVICE" else _read(hive, key, name)
+
+
+def _put(tid, value):
+    """Écrit la valeur d'un réglage ; None : celle de Windows par défaut."""
     import winreg
-    t = next(x for x in TWEAKS if x[0] == tid)
-    _, _, _, hive, key, name, private, _ = t
-    backup = json.loads(BACKUP.read_text(encoding="utf-8")) if BACKUP.exists() else {}
+    _, _, _, hive, key, name, _, _ = _tweak(tid)
     if hive == "SERVICE":
-        if enable:
-            backup.setdefault(tid, _service_start(key))
-            subprocess.run(["sc", "stop", key], capture_output=True, stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
-            r = subprocess.run(["sc", "config", key, "start=", "disabled"], capture_output=True, stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
-        else:
-            mode = {2: "auto", 3: "demand"}.get(backup.pop(tid, 2) or 2, "auto")
-            r = subprocess.run(["sc", "config", key, "start=", mode], capture_output=True, stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
-            subprocess.run(["sc", "start", key], capture_output=True, stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
-        if r.returncode != 0:
+        def sc(*args):
+            return subprocess.run(["sc", *args], capture_output=True, stdin=subprocess.DEVNULL, creationflags=NO_WINDOW).returncode
+        if value == 4:
+            sc("stop", key)
+        if sc("config", key, "start=", {3: "demand", 4: "disabled"}.get(value, "auto")):
             raise PermissionError("droits administrateur requis")
-    else:
-        if enable:
-            backup.setdefault(tid, _read(hive, key, name))
-            with winreg.CreateKeyEx(_hive(hive), key, 0, winreg.KEY_SET_VALUE) as k:
-                winreg.SetValueEx(k, name, 0, winreg.REG_DWORD, private)
+        if value != 4:
+            sc("start", key)
+        return
+    with winreg.CreateKeyEx(_hive(hive), key, 0, winreg.KEY_SET_VALUE) as k:
+        if value is None:
+            try:
+                winreg.DeleteValue(k, name)
+            except FileNotFoundError:
+                pass
         else:
-            old = backup.pop(tid, None)
-            with winreg.CreateKeyEx(_hive(hive), key, 0, winreg.KEY_SET_VALUE) as k:
-                if old is None:
-                    try:
-                        winreg.DeleteValue(k, name)
-                    except OSError:
-                        pass
-                else:
-                    winreg.SetValueEx(k, name, 0, winreg.REG_DWORD, int(old))
-    BACKUP.write_text(json.dumps(backup, indent=2), encoding="utf-8")
-    return True
+            winreg.SetValueEx(k, name, 0, winreg.REG_DWORD, int(value))
+
+
+def put_tweaks(values):
+    """Partie exécutée en administrateur : seulement les réglages connus qui concernent tout le PC."""
+    for t in TWEAKS:
+        if t[7] and t[0] in values:
+            try:
+                _put(t[0], values[t[0]])
+            except OSError:
+                continue
+
+
+def apply_tweaks(ids, enable=True, progress=None):
+    """Applique des réglages confidentiels (True) ou remet les valeurs d'origine (False). Ceux qui concernent tout le PC passent par
+    une seule demande d'autorisation de Windows, sans relancer Malryx. Renvoie {réglage : raison} de ceux qui n'ont pas changé."""
+    from . import elevate
+    backup, failed, later = _saved(), {}, {}
+
+    def save():
+        BACKUP.write_text(json.dumps(backup, indent=2), encoding="utf-8")
+    fresh = [t for t in ids if enable and t not in backup]
+    for tid in fresh:
+        backup[tid] = _current(tid)
+    if fresh:
+        save()                      # avant d'y toucher : l'original n'est jamais perdu, même si Malryx s'arrête ici
+    values = {tid: ((4 if _tweak(tid)[3] == "SERVICE" else _tweak(tid)[6]) if enable else backup.get(tid)) for tid in ids}
+    for tid, value in values.items():
+        try:
+            _put(tid, value)
+        except PermissionError:
+            later[tid] = value
+        except OSError as e:
+            failed[tid] = str(e)
+    if later and elevate.available():
+        if progress:
+            progress("Autorisation administrateur demandée par Windows…")
+        reason = "refusé par Windows, même en administrateur"
+        try:
+            elevate.run("tweaks", values=later)
+        except elevate.Cancelled:
+            reason = "autorisation administrateur refusée"
+        except OSError as e:
+            reason = str(e)
+        for tid, value in later.items():
+            if _current(tid) != value and not (value is None and _tweak(tid)[3] == "SERVICE"):
+                failed[tid] = reason
+    else:
+        failed.update(dict.fromkeys(later, "droits administrateur requis"))
+    for tid in ids:
+        if (tid in failed) == enable and (enable is False or tid in fresh):
+            backup.pop(tid, None)   # rien n'a été modifié, ou tout est remis comme avant : plus rien à retenir
+    save()
+    return failed
 
 
 # ---------------------------------------------------------------------------- webcam / micro
@@ -236,9 +292,10 @@ CAP = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\Consen
 
 
 def _filetime(v):
-    if not v:
+    try:
+        return datetime.fromtimestamp((v - 116444736000000000) / 1e7) if v else None
+    except (TypeError, ValueError, OverflowError, OSError):         # valeur du registre abîmée
         return None
-    return datetime.fromtimestamp((v - 116444736000000000) / 1e7)
 
 
 def device_access(device):
@@ -278,11 +335,11 @@ class DeviceMonitor:
 
     def __init__(self, settings, emit):
         self.settings, self.emit = settings, emit
-        self.stop_evt = threading.Event()
+        self.stop_evt = None
         self.active = set()
 
-    def _loop(self):
-        while not self.stop_evt.is_set():
+    def _loop(self, stop):
+        while not stop.wait(3):
             if self.settings["camera_monitor"]:
                 now = set()
                 for dev, label in (("webcam", "caméra"), ("microphone", "micro")):
@@ -294,25 +351,30 @@ class DeviceMonitor:
                             if key not in self.active and not allowed:
                                 self.emit("device_access", {"device": label, "app": a["app"], "name": a["name"]})
                 self.active = now
-            self.stop_evt.wait(3)
 
     def start(self):
-        if IS_WIN:
-            self.stop_evt.clear()
-            threading.Thread(target=self._loop, daemon=True, name="device-monitor").start()
+        if IS_WIN and self.stop_evt is None:
+            self.stop_evt = threading.Event()
+            threading.Thread(target=self._loop, args=(self.stop_evt,), daemon=True, name="device-monitor").start()
 
     def stop(self):
-        self.stop_evt.set()
+        if self.stop_evt:
+            self.stop_evt.set()
+            self.stop_evt = None
 
 
 # ---------------------------------------------------------------------------- destructeur
 def is_ssd(path):
-    if not IS_WIN:
+    drive = os.path.splitdrive(os.path.abspath(path))[0].rstrip(":")
+    if not IS_WIN or len(drive) != 1:           # lecteur réseau : inconnu
         return False
     from . import winsys
-    drive = os.path.splitdrive(os.path.abspath(path))[0].rstrip(":")
     rows = winsys._ps_json(f"(Get-Partition -DriveLetter {drive} | Get-Disk | Get-PhysicalDisk).MediaType", timeout=20)
     return any(str(r) in ("SSD", "4") for r in rows)
+
+
+def _is_link(p):
+    return os.path.islink(p) or os.path.isjunction(p)
 
 
 def _left(paths):
@@ -342,22 +404,41 @@ def shred_all(paths, passes=1, progress=None):
 
 
 def shred(paths, passes=1, progress=None):
-    """Écrase le contenu (données aléatoires), renomme, tronque puis supprime. Renvoie (fichiers, erreurs)."""
-    files = []
-    for p in paths:
-        p = Path(p)
-        if p.is_dir():
-            files += [Path(dp) / f for dp, _, fs in os.walk(p) for f in fs]
+    """Écrase le contenu (données aléatoires), renomme, tronque puis supprime. Renvoie (fichiers, erreurs).
+    Un lien vers un autre endroit est seulement retiré : ce qu'il désigne n'a pas été choisi et n'est jamais touché."""
+    from . import ransomware
+    files, links = [], []
+    for p in map(Path, paths):
+        if _is_link(p):
+            links.append(p)
+        elif p.is_dir():
+            for dp, dirs, fs in os.walk(p):
+                inner = [d for d in dirs if _is_link(Path(dp) / d)]
+                links += [Path(dp) / d for d in inner]
+                dirs[:] = [d for d in dirs if d not in inner]
+                for f in fs:
+                    (links if _is_link(Path(dp) / f) else files).append(Path(dp) / f)
         elif p.exists():
             files.append(p)
     done, errors = 0, []
+    for ln in links:
+        try:
+            os.unlink(ln)
+            done += 1
+        except OSError as e:
+            errors.append(f"{ln} ({e})")
     for i, f in enumerate(files):
         if progress:
             progress(f"Destruction {i + 1}/{len(files)} : {f.name}")
         try:
-            size = f.stat().st_size
+            st = f.stat()
+            size = st.st_size
+            if st.st_nlink > 1:
+                errors.append(f"{f} (gardé : le même fichier existe aussi sous un autre nom sur ce disque)")
+                continue
             if not os.access(f, os.W_OK):
                 os.chmod(f, 0o600)          # attribut « lecture seule »
+            ransomware.ours(f)              # ces écritures aléatoires ressemblent à un chiffrement : ne pas s'alerter soi-même
             with open(f, "r+b", buffering=0) as fh:
                 for _ in range(max(1, passes)):
                     fh.seek(0)
@@ -369,14 +450,14 @@ def shred(paths, passes=1, progress=None):
                     os.fsync(fh.fileno())
                 fh.truncate(0)
             new = f.with_name(secrets.token_hex(8))
+            ransomware.ours(new)
             f.rename(new)
             new.unlink()
             done += 1
         except OSError as e:
             errors.append(f"{f} ({e})")
-    for p in paths:  # dossiers vides restants
-        p = Path(p)
-        if p.is_dir():
+    for p in map(Path, paths):  # dossiers vides restants
+        if p.is_dir() and not _is_link(p):
             for dp, dirs, _ in os.walk(p, topdown=False):
                 for d in dirs:
                     try:

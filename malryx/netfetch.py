@@ -5,11 +5,13 @@ l'adresse obtenue en conservant le nom d'hôte pour TLS (SNI + vérification du 
 La sécurité TLS est donc intacte : seul le DNS local est contourné."""
 import http.client
 import json
+import os
 import socket
 import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
 UA = "Malryx-Updater"
 OFFLINE = False   # positionné par l'application : en mode hors ligne, AUCUNE connexion n'est ouverte
@@ -22,6 +24,8 @@ class OfflineError(OSError):
 def _guard():
     if OFFLINE:
         raise OfflineError("mode hors ligne activé : aucune connexion réseau")
+
+
 DOH = [
     "https://1.1.1.1/dns-query?name={h}&type=A",
     "https://8.8.8.8/resolve?name={h}&type=A",
@@ -74,8 +78,12 @@ def _get_direct(url, headers, timeout):
         if not ip:
             raise OSError(f"{u.hostname} introuvable (DNS local et DNS-over-HTTPS en échec)")
         c = _PinnedHTTPS(u.hostname, ip, port=u.port or 443, timeout=timeout)
-        c.request("GET", (u.path or "/") + (f"?{u.query}" if u.query else ""), headers={"Host": u.hostname, **headers})
-        r = c.getresponse()
+        try:
+            c.request("GET", (u.path or "/") + (f"?{u.query}" if u.query else ""), headers={"Host": u.hostname, **headers})
+            r = c.getresponse()
+        except OSError:
+            _doh_cache.pop(u.hostname, None)        # adresse changée depuis : redemandée au prochain essai
+            raise
         if r.status in (301, 302, 303, 307, 308):
             url = urllib.parse.urljoin(url, r.getheader("Location")); r.read(); c.close()
             continue
@@ -109,22 +117,17 @@ def fetch_json(url, **kw):
 
 def download(url, dest, progress=None, headers=None, timeout=120):
     """Télécharge vers dest (fichier temporaire puis renommage atomique). Renvoie la taille."""
-    import os
-    tmp = str(dest) + ".part"
-    r = open_url(url, headers=headers, timeout=timeout)
-    total = int(r.getheader("Content-Length") or 0)
-    done = 0
-    with open(tmp, "wb") as f:
-        while True:
-            chunk = r.read(1 << 20)
-            if not chunk:
-                break
-            f.write(chunk); done += len(chunk)
-            if progress and total:
-                progress(f"{done / 1e6:.0f} / {total / 1e6:.0f} Mo")
-    r.close()
-    if total and done != total:
-        os.remove(tmp)
-        raise OSError("téléchargement incomplet")
-    os.replace(tmp, dest)
+    tmp, done = Path(f"{dest}.part"), 0
+    try:
+        with open_url(url, headers=headers, timeout=timeout) as r, open(tmp, "wb") as f:
+            total = int(r.getheader("Content-Length") or 0)
+            for chunk in iter(lambda: r.read(1 << 20), b""):
+                f.write(chunk); done += len(chunk)
+                if progress and total:
+                    progress(f"{done / 1e6:.0f} / {total / 1e6:.0f} Mo")
+        if total and done != total:
+            raise OSError("téléchargement incomplet")
+        os.replace(tmp, dest)
+    finally:
+        tmp.unlink(missing_ok=True)         # coupure ou annulation : jamais 300 Mo oubliés sur le disque
     return done
