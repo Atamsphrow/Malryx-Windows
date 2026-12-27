@@ -89,6 +89,7 @@ function Invoke-Selftest($exe, $name, $appdata) {
         Show-CrashLogs $appdata
         return "$name : $($r.'problèmes'.Count) problème(s)"
     }
+    if ($code -ne 0) { Write-Host "::warning::$name : tout a été vérifié, mais l'application s'est terminée par une erreur (code $code)" }
     return $null
 }
 

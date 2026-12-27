@@ -65,13 +65,15 @@ if ($Tests -or $env:GITHUB_ACTIONS) {
     Step "Tests"
     python -m pip install "pytest>=9" --quiet
     $env:PYTHONIOENCODING = "utf-8"
-    python -m pytest tests -q -rf --tb=short -p no:cacheprovider -o faulthandler_timeout=180 -o faulthandler_exit_on_timeout=true |
+    python -m pytest tests -v -rfE --tb=short -p no:cacheprovider -o faulthandler_timeout=180 -o faulthandler_exit_on_timeout=true |
         Tee-Object -Variable result
     $code = $LASTEXITCODE
     Remove-Item Env:PYTHONIOENCODING
     if ($code -ne 0) {
         $failed = @($result | Where-Object { $_ -match '^(FAILED|ERROR) ' })
-        if ($env:GITHUB_ACTIONS) { $failed | Select-Object -First 8 | ForEach-Object { Write-Host "::error title=Test en échec::$_" } }
+        # aucun nom ? Python s'est arrêté d'un coup : la dernière ligne dit pendant quel test
+        $why = if ($failed) { $failed | Select-Object -First 8 } else { $result | Where-Object { "$_".Trim() } | Select-Object -Last 2 }
+        if ($env:GITHUB_ACTIONS) { $why | ForEach-Object { Write-Host "::error title=Test en échec::$_" } }
         throw "$($failed.Count) test(s) en échec (code $code)"
     }
 }
