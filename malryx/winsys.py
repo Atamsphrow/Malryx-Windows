@@ -6,6 +6,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from .paths import Stopped
+
 IS_WIN = sys.platform == "win32"
 
 try:
@@ -439,17 +441,42 @@ def defender_status():
 # ---------------------------------------------------------------------------
 # Éléments de démarrage : registre, dossiers Startup, tâches planifiées
 # ---------------------------------------------------------------------------
+_PS = ["powershell", "-NoProfile", "-NonInteractive", "-Command"]
+_ASKING = set()         # demandes à PowerShell en cours
+
+
+def _powershell(script, timeout):
+    """Ce que PowerShell répond (octets). Une demande peut durer une minute : stop_asking() l'interrompt."""
+    import subprocess
+    with subprocess.Popen([*_PS, script], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as p:
+        _ASKING.add(p)
+        try:
+            out = p.communicate(timeout=timeout)[0]
+        finally:
+            stopped = p not in _ASKING
+            _ASKING.discard(p)
+            p.kill()
+    if stopped:
+        raise Stopped           # et non « rien trouvé »
+    return out
+
+
+def stop_asking():
+    """Malryx se ferme : il n'attend plus les réponses de PowerShell."""
+    for p in list(_ASKING):
+        _ASKING.discard(p)
+        p.kill()
+
+
 def _ps_json(script, timeout=40):
     """Exécute PowerShell et renvoie le JSON produit (liste)."""
     if not IS_WIN:
         return []
     import json
-    import subprocess
     try:
-        out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
-                              f"[Console]::OutputEncoding=[Text.Encoding]::UTF8; {script} | ConvertTo-Json -Depth 3 -Compress"],
-                             capture_output=True, stdin=subprocess.DEVNULL, timeout=timeout,
-                             creationflags=0x08000000).stdout.decode("utf-8", errors="ignore").strip()
+        out = _powershell(f"[Console]::OutputEncoding=[Text.Encoding]::UTF8; {script} | ConvertTo-Json -Depth 3 -Compress",
+                          timeout).decode("utf-8", errors="ignore").strip()
         if not out:
             return []
         data = json.loads(out)
