@@ -175,6 +175,47 @@ def test_quitter(window, qapp, how):
     assert w._cleaned
 
 
+def test_fermer_pendant_une_demande_a_powershell(qapp, monkeypatch):
+    """PowerShell répond parfois en une minute (état du disque, tâches planifiées) : Malryx se ferme sans l'attendre."""
+    from malryx import winsys
+    from malryx.gui import workers
+    monkeypatch.setattr(winsys, "IS_WIN", True)
+    monkeypatch.setattr(winsys, "_PS", [sys.executable, "-c", "import time; time.sleep(300)"])
+    seen, w = [], workers.FuncWorker(winsys.scheduled_tasks)
+    w.result.connect(seen.append)
+    w.start()
+    assert spin(qapp, lambda: winsys._ASKING)
+    assert workers.stop_all(60)
+    spin(qapp, seconds=0.1)
+    assert not seen and not winsys._ASKING       # une réponse interrompue n'est pas « aucune tâche planifiée »
+
+
+def test_la_fin_du_programme_n_est_pas_un_plantage():
+    """Un fil encore occupé (téléchargement…) quand Malryx se ferme : Qt terminait le programme par une erreur."""
+    code = """if 1:
+        import sys, time
+        import main
+        from PySide6.QtCore import QTimer
+        from PySide6.QtWidgets import QApplication
+        from malryx.gui import main_window, workers
+
+        class Window:
+            def __init__(self, **k):
+                self.w = workers.FuncWorker(time.sleep, 300)
+                self.w.start()
+                QTimer.singleShot(300, QApplication.quit)
+
+            def cleanup(self):
+                workers.stop_all(0.2)
+
+        main_window.MainWindow, main_window.send_to_running = Window, lambda args: False
+        sys.argv = ["Malryx"]
+        print("fin", flush=True)
+        sys.exit(main.main())"""
+    r = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, timeout=120)
+    assert r.returncode == 0 and b"fin" in r.stdout, (r.returncode, r.stderr[-600:])
+
+
 def test_fermer_la_fenetre_garde_la_protection(window, qapp, monkeypatch):
     from malryx.gui import main_window as mw
     monkeypatch.setattr(mw.QSystemTrayIcon, "isSystemTrayAvailable", staticmethod(lambda: True))

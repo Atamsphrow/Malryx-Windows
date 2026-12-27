@@ -95,11 +95,11 @@ def test_reveil_complet_en_revenant_sur_la_fenetre(sleeper, app, monkeypatch):
     a = find(sleeper, exe)
     a["pids"] = a["pids"][1:]                       # la fenêtre est celle du premier processus, resté éveillé
     awake = next(p for p in procs if p.pid not in a["pids"])
-    assert sleeper.sleep_app(a) == 2 and until(lambda: sum(map(frozen, procs)) == 2, 2)
+    assert sleeper.sleep_app(a) == 2 and until(lambda: sum(map(frozen, procs)) == 2)
     time.sleep(1.2)
     assert sum(map(frozen, procs)) == 2
     monkeypatch.setattr(performance, "_window_pid", lambda: awake.pid)
-    assert until(lambda: not any(map(frozen, procs)), 3) and until(lambda: sleeper.events, 1)
+    assert until(lambda: not any(map(frozen, procs))) and until(lambda: sleeper.events)
     assert ("sleep_wake", a["name"]) in sleeper.events and not sleeper.sleeping
 
 

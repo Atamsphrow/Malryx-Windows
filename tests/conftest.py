@@ -35,6 +35,12 @@ from malryx import winsys  # noqa: E402
 winsys._SHELL_FOLDERS = r"Software\Malryx\Tests"      # Documents déplacé dans OneDrive : les tests surveilleraient le vrai dossier
 
 
+def pytest_sessionfinish():
+    """Un chargement encore en cours à la fin des tests : Python se terminerait par une erreur, et le build échouerait."""
+    from malryx.gui.workers import stop_all
+    stop_all(60)
+
+
 @pytest.fixture
 def home():
     return Path.home()
