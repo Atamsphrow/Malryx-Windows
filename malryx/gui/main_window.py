@@ -889,6 +889,7 @@ class MainWindow(QMainWindow):
         if self._cleaned:           # appelé à la fermeture, puis par Qt
             return
         self._cleaned = True
+        self.server.close()         # un fichier choisi maintenant dans l'Explorateur attend le prochain Malryx, au lieu d'être perdu
         self.hide(); self.tray.hide()       # la fermeture paraît immédiate ; l'arrêt de ClamAV prend quelques secondes
         for t in (self.timer, self.sched, self._ask_timer):
             t.stop()

@@ -4,7 +4,10 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 from pathlib import Path
+
+from .paths import Stopped
 
 IS_WIN = sys.platform == "win32"
 
@@ -113,10 +116,15 @@ def _change_time(path):
 def stamp(path):
     """Identité d'un fichier à un instant donné : (taille, date, dernier changement réel, création, numéro sur le disque).
     Un programme peut remettre l'ancienne date d'un fichier qu'il vient de modifier ; Windows note à part le moment du vrai
-    changement, que os.stat ne montre pas."""
+    changement, que os.stat ne montre pas.
+
+    L'horloge de Windows avance par pas de 16 ms : deux changements plus rapprochés portent la même date. Un fichier changé à
+    l'instant reçoit donc une identité unique, jamais reconnue ensuite : il sera relu."""
     st = os.stat(path)
-    return (st.st_size, st.st_mtime_ns, _change_time(path) if IS_WIN else st.st_ctime_ns,
-            getattr(st, "st_birthtime_ns", None) or st.st_ctime_ns, st.st_ino)
+    changed = _change_time(path) if IS_WIN else st.st_ctime_ns
+    if changed and abs(time.time_ns() - ((changed - 116444736000000000) * 100 if IS_WIN else changed)) < 50_000_000:
+        changed = int.from_bytes(os.urandom(8))
+    return st.st_size, st.st_mtime_ns, changed, getattr(st, "st_birthtime_ns", None) or st.st_ctime_ns, st.st_ino
 
 
 def walk(roots, cancel=None):
@@ -439,17 +447,42 @@ def defender_status():
 # ---------------------------------------------------------------------------
 # Éléments de démarrage : registre, dossiers Startup, tâches planifiées
 # ---------------------------------------------------------------------------
+_PS = ["powershell", "-NoProfile", "-NonInteractive", "-Command"]
+_ASKING = set()         # demandes à PowerShell en cours
+
+
+def _powershell(script, timeout):
+    """Ce que PowerShell répond (octets). Une demande peut durer une minute : stop_asking() l'interrompt."""
+    import subprocess
+    with subprocess.Popen([*_PS, script], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as p:
+        _ASKING.add(p)
+        try:
+            out = p.communicate(timeout=timeout)[0]
+        finally:
+            stopped = p not in _ASKING
+            _ASKING.discard(p)
+            p.kill()
+    if stopped:
+        raise Stopped           # et non « rien trouvé »
+    return out
+
+
+def stop_asking():
+    """Malryx se ferme : il n'attend plus les réponses de PowerShell."""
+    for p in list(_ASKING):
+        _ASKING.discard(p)
+        p.kill()
+
+
 def _ps_json(script, timeout=40):
     """Exécute PowerShell et renvoie le JSON produit (liste)."""
     if not IS_WIN:
         return []
     import json
-    import subprocess
     try:
-        out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
-                              f"[Console]::OutputEncoding=[Text.Encoding]::UTF8; {script} | ConvertTo-Json -Depth 3 -Compress"],
-                             capture_output=True, stdin=subprocess.DEVNULL, timeout=timeout,
-                             creationflags=0x08000000).stdout.decode("utf-8", errors="ignore").strip()
+        out = _powershell(f"[Console]::OutputEncoding=[Text.Encoding]::UTF8; {script} | ConvertTo-Json -Depth 3 -Compress",
+                          timeout).decode("utf-8", errors="ignore").strip()
         if not out:
             return []
         data = json.loads(out)
