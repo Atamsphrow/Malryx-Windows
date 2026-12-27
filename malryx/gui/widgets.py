@@ -437,11 +437,16 @@ class SelectAll(QPushButton):
 class EmptyState(QWidget):
     def __init__(self, icon, title, text):
         super().__init__()
+        # centré par des espaces, et non par setAlignment : Qt calculerait la hauteur du texte pour une autre largeur que la vraie,
+        # et la dernière ligne manquerait
         v = QVBoxLayout(self)
-        v.setAlignment(Qt.AlignCenter)
+        v.addStretch()
         il = icon_label(icon, C["muted"], 44)
         v.addWidget(il, 0, Qt.AlignHCenter)
         t = label(title, "Section"); t.setAlignment(Qt.AlignCenter)
         v.addWidget(t)
         d = label(text, muted=True, wrap=True); d.setAlignment(Qt.AlignCenter); d.setMaximumWidth(460)
-        v.addWidget(d, 0, Qt.AlignHCenter)
+        row = QHBoxLayout()
+        row.addStretch(1); row.addWidget(d, 1000); row.addStretch(1)
+        v.addLayout(row)
+        v.addStretch()

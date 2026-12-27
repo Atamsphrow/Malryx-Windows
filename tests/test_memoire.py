@@ -1,6 +1,7 @@
 """Mémoire des fichiers sains (analyse rapide) et réglages."""
 import json
 import os
+import time
 from datetime import datetime, timedelta
 
 import pytest
@@ -19,9 +20,10 @@ def forget():
     known.forget()
 
 
-def old(path, content=b"MZ" + b"\0" * 400):
+def old(path, content=b"MZ" + b"\0" * 400, wait=0.06):
     path.write_bytes(content)
     os.utime(path, (1e9, 1e9))
+    time.sleep(wait)                # un fichier changé à l'instant n'est jamais retenu
     return path
 
 
@@ -40,6 +42,18 @@ def test_la_moindre_difference_fait_relire(tmp_path):
     assert fresh().old == {}                                                  # fichier abîmé : on repart de zéro
 
 
+def test_deux_changements_dans_le_meme_instant(tmp_path):
+    """L'horloge de Windows avance par pas de 16 ms : un fichier modifié juste après son contrôle passait pour inchangé."""
+    k = known.KnownFiles("ab" * 32)
+    for i in range(30):
+        f = old(tmp_path / f"{i}.exe", wait=0)
+        k.add(f, stamp(f))
+        old(f, b"MZ" + b"\1" * 400, wait=0)
+        assert not k.has(f, stamp(f))
+        time.sleep(0.06 * (i == 29))
+        assert not k.has(f, stamp(f))
+
+
 def test_fichiers_disparus_oublies_seulement_si_l_analyse_est_complete(tmp_path):
     a, b = old(tmp_path / "a"), old(tmp_path / "b")
     k = known.KnownFiles("00" * 32); k.add(a, stamp(a)); k.add(b, stamp(b)); k.save(True)
@@ -56,7 +70,7 @@ def quick(qapp, engine, settings, tmp_path, monkeypatch):
     from malryx.gui import workers
     folder = tmp_path / "Téléchargements"; folder.mkdir()
     for i in range(20):
-        old(folder / f"prog{i}.exe", b"MZ" + bytes([i]) * 5000)
+        old(folder / f"prog{i}.exe", b"MZ" + bytes([i]) * 5000, wait=0)
     monkeypatch.setattr(winsys, "risky_dirs", lambda: [folder])
     for name, value in (("running_executables", {}), ("all_startup_items", []), ("registry_findings", [])):
         monkeypatch.setattr(winsys, name, lambda v=value: v)
@@ -66,6 +80,7 @@ def quick(qapp, engine, settings, tmp_path, monkeypatch):
 
     def run(mode="rapide", paths=()):
         read.clear()
+        time.sleep(0.06)
         got = run_worker(qapp, workers.ScanWorker(engine, settings, mode, paths))
         return sorted(read), got["done"][0]
     run.folder = folder
