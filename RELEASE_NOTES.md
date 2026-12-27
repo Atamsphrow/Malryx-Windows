@@ -49,6 +49,7 @@ Tout le code a été relu et corrigé. Plus de 200 tests automatiques sont maint
 
 **Fermeture**
 - Fermer Malryx pendant qu'une page chargeait encore affichait « Erreur fatale de la bibliothèque graphique Qt ».
+- Un fichier choisi dans l'Explorateur pendant que Malryx se fermait était oublié.
 
 ## Performances
 - Analyse environ 60 % plus rapide sans ClamAV (mesuré sur 4 cœurs) ; avec ClamAV, un fichier est analysé par cœur et les autres programmes gardent la priorité.
