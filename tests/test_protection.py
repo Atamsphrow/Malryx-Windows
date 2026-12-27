@@ -250,7 +250,9 @@ def test_appats(shield, docs):
     c.unlink(); shield.on_event("deleted", str(c))
     assert not wait_for(lambda: shield.alerts, 0.3)                          # supprimé seul : un nettoyage, pas une attaque
     c = docs / ransomware.CANARY_NAMES[2]
-    c.write_bytes(os.urandom(4000)); shield.on_event("modified", str(c))
+    with open(c, "r+b") as f:               # réécrit sur place : Windows refuse de recréer un fichier caché
+        f.write(os.urandom(4000))
+    shield.on_event("modified", str(c))
     assert wait_for(lambda: shield.alerts)
     shield.deploy(); assert shield._intact(c)                               # l'appât abîmé est remis en état
 

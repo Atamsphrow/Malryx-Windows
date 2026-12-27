@@ -66,6 +66,23 @@ def cut(w):
     return out
 
 
+def test_message_d_une_page_vide_jamais_coupe(qapp):
+    """Page Appareils sans téléphone : la dernière ligne des explications manquait, selon la largeur de la fenêtre."""
+    if not QFontDatabase.families():
+        pytest.skip("aucune police ici : les largeurs ne veulent rien dire")
+    from malryx.gui.pages_devices import HELP
+    from malryx.gui.widgets import EmptyState
+    e = EmptyState("phone", "Aucun téléphone sélectionné", "Branchez un téléphone Android avec le débogage USB activé.\n\n" + HELP)
+    e.show()
+    bad = []
+    for width in range(330, 1400, 2):
+        e.resize(width, 537); qapp.processEvents()
+        if cut(e):
+            bad.append(width)
+    e.hide(); e.deleteLater()
+    assert not bad, bad
+
+
 class Screen:
     def __init__(self, w, h):
         self.availableGeometry = lambda: QRect(0, 0, w, h)
@@ -157,8 +174,10 @@ def test_suspects_signales_sur_le_tableau_de_bord(window, qapp, tmp_path, dialog
 def test_quitter_sans_jamais_avoir_ouvert_la_fenetre(window, qapp):
     """Lancé avec Windows (réduit), puis « Quitter Malryx » : tout doit s'arrêter."""
     w = window()
+    assert w.server.isListening()
     w.quit()
     assert w._cleaned and not w.rtp.running
+    assert not w.server.isListening()       # sinon un fichier choisi à ce moment dans l'Explorateur serait perdu
     assert spin(qapp, lambda: w.sleep_mgr.stop_evt is None and w.devmon.stop_evt is None)
 
 
