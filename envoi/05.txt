@@ -1,0 +1,534 @@
+=== malryx/gui/pages_devices.py
+@ 124 5 6
+                rows.append(("phone", C["warn"], f"{d['serial']}\n" + ("Autorisez le débogage sur le téléphone" if d["state"] == "unauthorized"
+                                                                       else "Ne répond pas : rebranchez le câble")))
+        self.devs = devs
+        self.no_phone.setText("Aucun téléphone branché." if self.app.adb else "L'outil Android (adb) est absent.")
+        self.no_usb.setText("Aucune clé USB branchée.")
+        self._fill(self.phones, rows)
+@ 133 5 13
+        else:
+            self._select_phone(idx)
+        self._fill(self.usb, [("usb", C["accent"], str(d)) for d in drives])
+
+    @staticmethod
+    def _fill(box, rows):
+        """Ne touche à la liste que si elle a changé : la sélection de l'utilisateur n'est plus perdue toutes les 6 secondes."""
+        if [box.item(i).text() for i in range(box.count())] == [t for _, _, t in rows]:
+            return
+        box.blockSignals(True); box.clear()
+        for ic, col, text in rows:
+            box.addItem(QListWidgetItem(icon(ic, col, 20), text))
+        box.blockSignals(False)
+@ 157 3 15
+                lab.setText(str(v)); lab.setToolTip(str(v))
+        if changed and not (self.worker and self.worker.isRunning()):
+            self._clear()
+
+    def _clear(self):
+        self.results = []
+        self.table.setRowCount(0)
+        self.r_title.setText("Applications"); self.p_lab.setText("")
+        self.table.hint.setText("Cliquez sur « Analyser le téléphone » pour vérifier ses applications.")
+
+    def _stop(self):
+        if self.worker:
+            self.worker.cancel()
+            self.a_stop.setEnabled(False)
+            self.p_lab.setText("Arrêt après l'application en cours…")
+@ 162 1 1
+        if not self.current or self.worker and self.worker.isRunning():
+@ 164 3 4
+        self._clear()
+        self.table.hint.setText("Analyse en cours…")
+        self.scanned = dict(self.current)       # le téléphone affiché peut changer pendant l'analyse
+        self.a_scan.hide(); self.a_stop.setEnabled(True); self.a_stop.show(); self.p_bar.show(); self.p_bar.setRange(0, 0)
+@ 177 1 2
+        if self.a_stop.isEnabled():
+            self.p_lab.setText(f"{i}/{n} · {cur}" if n else cur)
+@ 182 1 1
+            history.add(f"Android ({self.scanned.get('modele', '')})", r, "détecté")
+@ 194 1 1
+        for r in sorted(self.results, key=lambda x: (order.get(x["verdict"], 2), -x["score"])):
+@ 199 0 2
+        self._filter()
+        self.table.hint.setText("" if s.get("error") or s["cancelled"] else "Aucune application à risque.")
+@ 200 1 1
+            self.p_lab.setText(f"Analyse interrompue après {len(self.results)} élément(s) : {s['error']}.")
+@ 202 2 3
+        self.p_lab.setText(("Analyse arrêtée · " if s["cancelled"] else "") + f"{s['count']} éléments analysés en {duration(s['seconds'])} · "
+                           f"{s['malware']} malveillant(s) · {s['suspect']} suspect(s)" +
+                           (f" · {len(s['failed'])} illisible(s) : {', '.join(s['failed'][:3])}" if s["failed"] else ""))
+@ 205 1 0
+@ 207 1 1
+            self.app.notify("Menaces sur le téléphone", f"{s['malware']} élément(s) malveillant(s) détecté(s)", True, page="devices")
+@ 212 1 2
+            info(self, "Désinstaller", "Sélectionnez une ou plusieurs applications dans la liste.\n"
+                 "Les fichiers du stockage (📁) sont à supprimer depuis le téléphone.")
+@ 214 1 1
+        names = "\n".join("• " + d["package"] for d in sel[:12]) + (f"\n… et {len(sel) - 12} autre(s)" if len(sel) > 12 else "")
+@ 217 3 22
+        self.un_btn.setEnabled(False)
+
+        def work(progress):
+            out = []
+            for d in sel:
+                progress(f"Désinstallation de {d['package']}…")
+                try:
+                    out.append((d, *self.app.adb.uninstall(d["device"], d["package"])))
+                except Exception as e:
+                    out.append((d, False, str(e)))
+            return out
+        self._unw = TaskWorker(work)
+        self._unw.progress.connect(self.p_lab.setText)
+        self._unw.result.connect(self._uninstalled); self._unw.start()
+
+    def _uninstalled(self, res):
+        self.un_btn.setEnabled(True)
+        if isinstance(res, Exception):
+            info(self, "Désinstaller", str(res)); return
+        gone = {d["package"] for d, ok, _ in res if ok}
+        for d, ok, out in res:
+            history.add("Android", d, "désinstallé" if ok else f"non désinstallé ({out})")
+@ 221 1 1
+        self.results = [r for r in self.results if r["package"] not in gone]
+@ 223 0 6
+        failed = [f"• {d['package']} : {out}" for d, ok, out in res if not ok]
+        self.p_lab.setText(f"{len(gone)} application(s) désinstallée(s).")
+        if failed:
+            info(self, "Désinstaller", f"{len(failed)} application(s) non désinstallée(s) :\n" + "\n".join(failed[:6]) +
+                 "\n\nSi l'application est « administrateur de l'appareil », retirez-lui d'abord ce droit : Paramètres → Sécurité → "
+                 "Administrateurs de l'appareil.")
+@ 226 1 1
+        d = DetailDialog(self, r, [] if r["package"].startswith("📁") else [("Désinstaller", "u", "Danger")])
+@ 232 1 0
+@ 234 4 3
+        sel = [i.text() for i in self.usb.selectedItems() if i.text() in drives]
+        if sel or drives:
+            self.app.start_scan("personnalisée", sel or drives)
+=== malryx/gui/pages_history.py
+@ 1 1 1
+import csv
+@ 8 0 1
+from ..cleaner import human
+@ 9 0 1
+from .pages_scan import duration, sum_up
+@ 13 0 22
+def file_name(meta):
+    """Nom du fichier, quel que soit le système qui a écrit le chemin."""
+    return str(meta["original"]).replace("\\", "/").rsplit("/", 1)[-1]
+
+
+def names(sel):
+    """« facture.exe, jeu.exe et 3 autre(s) »"""
+    return ", ".join(file_name(m) for _, m in sel[:3]) + (f" et {len(sel) - 3} autre(s)" if len(sel) > 3 else "")
+
+
+def numbers(rep):
+    """Résumé d'un rapport ; un rapport abîmé ou d'une ancienne version n'empêche pas la page de s'afficher."""
+    s = rep["summary"]
+    return {**s, **{k: s[k] if isinstance(s.get(k), (int, float)) else 0 for k in ("count", "malware", "suspect", "seconds")}}
+
+
+def safe(x):
+    """Un fichier peut s'appeler « =CMD(...) » : Excel exécuterait sa formule en ouvrant l'export."""
+    x = "" if x is None else str(x)
+    return "'" + x if x[:1] in ("=", "+", "-", "@", "\t", "\r") else x
+
+
+@ 15 1 1
+        super().__init__(app, "Historique des détections", "Quarantaine, journal des menaces et rapports d'analyse")
+@ 35 2 2
+        self.q_info = label("", muted=True, wrap=True); bar.addWidget(self.q_info, 1)
+        self.q_table = Table(["Date", "Menace", "Emplacement d'origine", "Taille"], stretch_col=2, path_col=2, hint="Aucun fichier en quarantaine.")
+@ 47 4 8
+        if not sel:
+            info(self, "Restaurer", "Cliquez d'abord sur les éléments à restaurer.")
+        elif confirm(self, "Restaurer", f"Restaurer {names(sel)} à l'emplacement d'origine ?\n\nIls pourront à nouveau s'exécuter et seront "
+                     "ajoutés à la liste autorisée : Malryx ne les signalera plus. À faire seulement si vous êtes sûr de vous.",
+                     "Restaurer", True):
+            self._run_restore({m["sha256"]: m for _, m in sel})
+
+    def _run_restore(self, metas, folder=None):
+@ 52 1 1
+        self._rw = TaskWorker(quarantine.restore_many, list(metas), settings=self.app.settings, folder=folder)
+@ 54 1 1
+        self._rw.result.connect(lambda res: self._restored(metas, res, folder)); self._rw.start()
+@ 56 1 1
+    def _restored(self, metas, res, folder=None):
+@ 61 9 15
+        for s, p, _ in res:
+            if p:
+                history.add("Quarantaine", metas[s], f"restauré vers {p}")
+        left = {s: metas[s] for s, p, _ in res if not p}
+        if not left:
+            info(self, "Restaurer", f"{len(res)} élément(s) restauré(s)" + (f" dans {folder}." if folder else "."))
+            return
+        text = f"{len(left)} élément(s) non restauré(s) :\n" + "\n".join(
+            f"• {file_name(metas[s])} : {why}" for s, p, why in [r for r in res if not r[1]][:6])
+        if folder is None and confirm(self, "Restaurer", text + "\n\nLes restaurer dans un autre dossier ?", "Choisir un dossier"):
+            d = QFileDialog.getExistingDirectory(self, "Dossier où restaurer les fichiers")
+            if d:
+                self._run_restore(left, d)
+        elif folder:
+            info(self, "Restaurer", text)
+@ 73 5 4
+        if not sel:
+            info(self, "Supprimer", "Cliquez d'abord sur les éléments à supprimer.")
+        else:
+            self._erase([m for _, m in sel], f"Supprimer définitivement {names(sel)} ?", "Supprimer")
+@ 81 2 9
+        if items:
+            self._erase(items, f"Supprimer définitivement les {len(items)} éléments en quarantaine ?", "Tout supprimer")
+
+    def _erase(self, items, question, button):
+        if not confirm(self, "Quarantaine", question + "\nIls ne pourront plus être récupérés.", button, True):
+            return
+        failed = 0
+        for m in items:
+            try:
+@ 84 1 6
+                history.add("Quarantaine", m, "supprimé définitivement")
+            except OSError:
+                failed += 1
+        self.on_show()
+        if failed:
+            info(self, "Quarantaine", f"{failed} élément(s) n'ont pas pu être supprimés (fichier utilisé par un autre programme ?).")
+@ 91 1 1
+        self.h_table = Table(["Date", "Source", "Menace", "Élément", "Action"], stretch_col=3, path_col=3, hint="Aucune détection pour l'instant.")
+@ 97 3 4
+        if not p:
+            return
+        try:
+            with open(p, "w", newline="", encoding="utf-8-sig", errors="replace") as f:
+@ 102 2 5
+                for e in history.entries(None):
+                    w.writerow([safe(x) for x in (e["date"], e["source"], e["threat"], e["verdict"], e["path"], e["sha256"], e["action"],
+                                                  " | ".join(map(str, e["reasons"] or [])))])
+        except OSError as e:
+            info(self, "Exporter l'historique", f"Fichier non enregistré : {quarantine.explain(e)}.\nS'il est ouvert dans Excel, fermez-le.")
+@ 106 2 6
+        if confirm(self, "Effacer", "Effacer tout l'historique des détections ?\nLa quarantaine n'est pas touchée.", "Effacer", True):
+            try:
+                history.clear()
+            except OSError as e:
+                info(self, "Effacer", quarantine.explain(e))
+            self.on_show()
+@ 112 1 2
+        self.r_table = Table(["Date", "Type", "Éléments", "Menaces", "Durée"], stretch_col=0, hint="Aucune analyse enregistrée.")
+        self.r_table.setMinimumWidth(450)       # la date entière
+@ 114 1 1
+        h.addWidget(self.r_table, 1)
+@ 116 1 2
+        self.r_text.setPlaceholderText("Cliquez sur une analyse pour lire son rapport.")
+        h.addWidget(self.r_text, 1)
+@ 124 9 10
+        s = numbers(rep)
+        lines = [f"Analyse {s.get('mode', '')} – {fmt_date(rep['date'])}" + (" – arrêtée avant la fin" if s.get("cancelled") else ""),
+                 sum_up(s), f"Menaces : {s['malware']}   Suspects : {s['suspect']}",
+                 "Étapes : " + " → ".join(rep.get("stages") or [])]
+        lines += [f"⚠ Étape en panne – {e}" for e in s.get("errors") or []] + [f"⚠ {n}" for n in s.get("notes") or []] + ["", "Détections :"]
+        found = rep.get("detections") or []
+        for d in found:
+            lines.append(f"  [{d.get('verdict')}] {d.get('threat') or ''} – {d.get('path')}")
+            lines += [f"      · {r}" for r in (d.get("reasons") or [])[:4]]
+        if not found:
+@ 139 1 1
+        bar.addWidget(label("Ces fichiers et dossiers ne sont jamais analysés ni signalés.", muted=True, wrap=True), 1)
+@ 142 1 1
+        self.a_table = Table(["Élément autorisé"], stretch_col=0, hint="Aucun élément autorisé.")
+@ 149 2 3
+        if d and (len(Path(d).parts) > 1 or confirm(self, "Liste autorisée", f"Autoriser {d} entièrement ?\nPlus rien ne sera analysé sur ce "
+                                                    "disque : un malware y serait invisible.", "Autoriser", True)):
+            self._allowed([d])
+@ 153 3 5
+        self._allowed(QFileDialog.getOpenFileNames(self, "Fichiers à autoriser")[0])
+
+    def _allowed(self, paths):
+        self.app.settings.allow([str(Path(p)) for p in paths])
+        self.on_show(); self.app.refresh_all()
+@ 158 2 1
+        self.app.settings.disallow([d for _, d in self.a_table.selected_data()])
+@ 170 2 2
+                                      m["original"], human(m.get("size"))], data=m)
+            self.q_info.setText(f"{len(items)} élément(s) isolé(s) et chiffré(s) : ils ne peuvent plus s'exécuter." if items else "")
+@ 179 1 1
+                s = numbers(rep)
+@ 181 1 1
+                                      duration(s["seconds"])], data=rep)
+=== malryx/gui/pages_pcscan.py
+@ 3 1 1
+from PySide6.QtWidgets import QHBoxLayout, QTableWidgetItem, QVBoxLayout, QWidget
+@ 5 1 2
+from .. import pcscan, winsys
+from ..paths import data_dir
+@ 13 2 3
+# problème → (page, onglet) où l'utilisateur peut agir
+WHERE = {"audit": ("tools", 0), "startup": ("performance", 0), "sleep": ("performance", 1), "health": ("performance", 3),
+         "cleanup": ("cleanup", 0), "signatures": ("settings", None)}
+@ 22 1 1
+    def __init__(self, size=150):
+@ 29 1 1
+        self.spin = (self.spin + 12) % 360; self.update()
+@ 33 1 1
+        self.t.start(33) if busy else self.t.stop()
+@ 54 1 1
+        super().__init__(app, "Analyse du PC", "Menaces, sécurité, espace, performances et confidentialité en une seule analyse")
+@ 56 1 1
+        self.worker = self._fw = None
+@ 70 1 1
+        self.stop_btn = btn("Arrêter", "stop", "Danger", slot=self._stop); self.stop_btn.hide()
+@ 93 1 2
+        self.table = Table(["", "Catégorie", "Problème", "Détail", "Action"], stretch_col=3,
+                           hint="Cliquez sur « Analyser mon PC » : les problèmes trouvés s'afficheront ici.")
+@ 103 0 1
+            self.title.setText("Analysez votre PC de temps en temps")
+@ 109 1 1
+        if self.stop_btn.isVisibleTo(self) or self._fw and self._fw.isRunning():       # analyse ou corrections en cours
+@ 111 1 1
+        self.table.setRowCount(0); self.res_info.setText(""); self.table.hint.setText("Analyse en cours…")
+@ 117 5 22
+        w = self.worker = PcScanWorker(self.app)
+
+        def step(s, i, n):
+            if self.worker is w:
+                self.sub.setText(f"Étape {min(i + 1, n)}/{n} : {s}")
+                self.ring.set(i / n, f"{int(100 * i / n)} %", s, C["accent"], busy=i < n)
+        w.step.connect(step)
+        w.done.connect(lambda r: self._done(r) if self.worker is w else None)
+        w.start()
+
+    def _stop(self):
+        """Réponse immédiate : l'étape en cours (PowerShell, winget…) peut mettre une minute à se terminer, sans gêner."""
+        w, self.worker = self.worker, None
+        if w:
+            w.cancel()
+        self._done(None)
+
+    def _failed(self, title, text):
+        self.title.setText(title); self.sub.setText(text); self.table.hint.setText("")
+        self.ring.set(0, "?", "non analysé", C["muted"])
+        for n, d in self.cards.values():
+            n.setText("—"); n.setStyleSheet(""); d.setText("")
+@ 125 0 2
+        if problems is None:
+            self._failed("Analyse arrêtée", "Relancez-la quand vous voulez : rien n'a été modifié."); return
+@ 126 1 2
+            self._failed("L'analyse a échoué", str(problems)); return
+        self.app.threats.add([t for p in problems if p["fix"] == "threats" for t in p["data"]])
+@ 128 0 1
+        self.table.hint.setText("Aucun problème : rien à corriger.")
+@ 165 2 4
+        elif p["fix"] == "review_threats":
+            self.app.pages["scan"].show_results("Éléments suspects", p["data"])
+        elif p["fix"] == "logs":
+            winsys.open_folder(data_dir("journaux"))
+@ 168 8 4
+            page, tab = WHERE[p["fix"]]
+            if tab is not None:
+                self.app.pages[page].tabs.setCurrentIndex(tab)
+            self.app.go(page)
+@ 185 0 4
+    def _busy(self, on):
+        for w in (self.fix_btn, self.go_btn, self.table):
+            w.setEnabled(not on)
+
+@ 186 1 1
+        self._busy(True)
+@ 205 1 1
+        self._busy(False)
+@ 235 1 1
+        self.app.settings["pcscan"] = {**self.app.settings["pcscan"], "problems": left}
+=== malryx/gui/pages_performance.py
+@ 1 0 1
+import os
+@ 2 1 0
+@ 6 1 1
+from PySide6.QtWidgets import (QHBoxLayout, QProgressBar, QSpinBox, QTabWidget, QTableWidgetItem,
+@ 10 2 3
+from ..engine import MALWARE, SUSPECT
+from .common import Page, btn, choose, fmt_date, info, offer_admin, pick
+from .theme import C
+@ 21 1 2
+        super().__init__(app, "Performances", "Accélérez le démarrage et libérez la mémoire de votre PC")
+        self.verdicts = {}          # programme -> résultat d'analyse, gardé quand la liste est actualisée
+@ 65 2 3
+        self.st_scan = btn("Analyser", "search", slot=self._scan_startup)
+        self.st_go = btn("  Activer / Désactiver", "zap", "Primary", slot=self._toggle_startup)
+        top.addWidget(self.st_scan); top.addWidget(self.st_go)
+@ 68 1 2
+        self.st_table = Table(["Programme", "Impact", "État", "Source", "Commande", "Verdict"], stretch_col=4,
+                              hint="Recherche des programmes qui se lancent avec Windows…")
+@ 81 0 1
+        self.st_table.hint.setText(f"Lecture impossible : {r}" if isinstance(r, Exception) else "Aucun programme ne se lance avec Windows.")
+@ 91 3 1
+        self.s_cnt.set(str(sum(not i.get("disabled") for i in items)))
+@ 95 3 4
+        items = sorted(items, key=lambda x: order.get(x["impact"], 4))
+        self.st_table.refill([([it["name"], it["impact"], "Désactivé" if it.get("disabled") else "Activé", it["source"], it["command"], ""], it)
+                              for it in items], key=lambda it: (it["source"], it["name"]))
+        for r, it in enumerate(items):
+@ 99 1 1
+            if it.get("disabled"):
+@ 101 0 6
+        self._show_verdicts()
+
+    def _show_verdicts(self):
+        for r, it in self.st_table.all_data():
+            if it.get("exe") in self.verdicts:
+                self.st_table.set_verdict(r, 5, self.verdicts[it["exe"]])
+@ 103 9 6
+        exes = {it["exe"] for _, it in self.st_table.all_data() if it.get("exe")}
+        if not exes:
+            return
+        self.st_scan.setEnabled(False); self.st_scan.setText("Analyse…")
+        self._ssw = FuncWorker(lambda: {e: self.app.engine.scan_file(e) if os.path.exists(e) else {"verdict": "INTROUVABLE"} for e in exes})
+        self._ssw.result.connect(self._startup_scanned); self._ssw.start()
+@ 114 0 1
+        self.st_scan.setEnabled(True); self.st_scan.setText("Analyser")
+@ 115 5 11
+            info(self, "Démarrage", str(res)); return
+        self.verdicts.update(res)
+        self._show_verdicts()
+        bad = [r for r in res.values() if r["verdict"] == MALWARE]
+        if bad:
+            self.app.threats.add(bad)
+            if choose(self, "Démarrage", f"{len(bad)} programme(s) malveillant(s) se lancent avec Windows.", ["Voir et traiter"], True) == 0:
+                self.app.show_threats()
+        else:
+            sus = sum(r["verdict"] == SUSPECT for r in res.values())
+            info(self, "Démarrage", f"{len(res)} programme(s) analysé(s) : aucune menace" + (f", {sus} à vérifier (voir la colonne Verdict)." if sus else "."))
+@ 122 1 1
+        sel = [it for _, it in self.st_table.selected_data()]
+@ 125 12 18
+        self.st_go.setEnabled(False)
+
+        def work():
+            done, denied, errors = [], [], []
+            for it in sel:
+                enable = bool(it.get("disabled"))
+                try:
+                    if winsys.set_startup_item(it, enable):
+                        done.append((it["name"], enable))
+                except PermissionError:
+                    denied.append(it["name"])
+                except OSError as e:
+                    errors.append(f"{it['name']} : {e}")
+            return done, denied, errors
+        self._stw = FuncWorker(work); self._stw.result.connect(self._startup_toggled); self._stw.start()
+
+    def _startup_toggled(self, res):
+        self.st_go.setEnabled(True)
+@ 138 0 5
+        if isinstance(res, Exception):
+            info(self, "Démarrage", str(res)); return
+        done, denied, errors = res
+        for name, enable in done:
+            self.app.log(f"Démarrage : {name} {'activé' if enable else 'désactivé'}")
+@ 171 1 1
+        self.sl_cand = Table(["Application", "Mémoire", "Processus"], stretch_col=0, hint="Recherche des applications…")
+@ 174 0 2
+        self.sl_never = btn("Exceptions…", slot=self._never); self.sl_never.hide()
+        r.addWidget(self.sl_never)
+@ 183 1 1
+        self.sl_sleep = Table(["Application", "Mémoire", "Depuis"], stretch_col=0, hint="Aucune application en veille.")
+@ 193 8 16
+        if busy(getattr(self, "_slw", None), self._refresh_sleep):
+            return
+        n, sm = len(self.app.settings["sleep_whitelist"]), self.app.sleep_mgr
+        self.sl_never.setText(f"Exceptions ({n})…"); self.sl_never.setVisible(n > 0)
+        self._slw = FuncWorker(lambda: (sm.candidates(), sm.sleeping_apps()))
+        self._slw.result.connect(self._sleep_loaded); self._slw.start()
+
+    def _sleep_loaded(self, r):
+        self.sl_cand.hint.setText(f"Lecture impossible : {r}" if isinstance(r, Exception) else
+                                  "Aucune application gourmande en arrière-plan : rien à endormir.")
+        if isinstance(r, Exception):
+            return
+        now = datetime.now().timestamp()
+        self.sl_cand.refill([([a["name"], H(a["mem"]), len(a["pids"])], a) for a in r[0]], key=lambda a: a["exe"])
+        self.sl_sleep.refill([([a["name"], H(a["mem"]), f"{max(0, int((now - a['since']) / 60))} min"], a) for a in r[1]],
+                             key=lambda a: a["exe"])
+@ 203 1 4
+        sel = [a for _, a in self.sl_cand.selected_data()]
+        if not sel:
+            info(self, "Mode veille", "Cliquez d'abord sur une application de la liste."); return
+        for a in sel:
+@ 205 1 2
+            if n:
+                self.app.log(f"Mode veille : {a['name']} ({n} processus)")
+@ 219 0 7
+    def _never(self):
+        out = pick(self, "Mode veille", "Ces applications ne sont jamais endormies. Retirez celles qui peuvent l'être à nouveau.",
+                   self.app.settings["sleep_whitelist"], "Retirer de la liste")
+        if out:
+            self.app.settings["sleep_whitelist"] = [x for x in self.app.settings["sleep_whitelist"] if x not in out]
+            self._refresh_sleep()
+
+@ 229 1 2
+        self.u_table = Table(["", "Logiciel", "Version installée", "Nouvelle version", "Priorité", "État"], stretch_col=1,
+                             hint="Cliquez sur « Rechercher » pour trouver les logiciels à mettre à jour.")
+@ 238 0 1
+        self.u_table.hint.setText("Recherche en cours…")
+@ 242 0 1
+        self.u_table.hint.setText("Tous vos logiciels sont à jour." if apps == [] else "")
+@ 249 2 5
+            r = self.u_table.add_row(["", a["name"], a["version"], a["available"], a["priority"],
+                                      "" if a["id"] else "À faire depuis le logiciel"], data=a)
+            it = self.u_table.item(r, 0)
+            if a["id"]:
+                it.setFlags(it.flags() | Qt.ItemIsUserCheckable); it.setCheckState(Qt.Checked)
+@ 256 1 1
+        self.u_go.setEnabled(any(a["id"] for a in apps))
+@ 259 1 1
+        rows = [(r, d) for r, d in self.u_table.all_data() if d["id"] and self.u_table.item(r, 0).checkState() == Qt.Checked]
+@ 261 2 2
+            info(self, "Logiciels", "Cochez d'abord au moins un logiciel."); return
+        self.u_go.setEnabled(False); self.u_an.setEnabled(False)
+@ 267 1 1
+                progress(f"Mise à jour de {a['name']} ({len(out) + 1}/{len(rows)})… Windows peut demander une autorisation.")
+@ 275 1 1
+        self.u_go.setEnabled(True); self.u_an.setEnabled(True)
+@ 280 1 1
+            it = QTableWidgetItem(("Redémarrage nécessaire" if "redémarrez" in msg else "À jour") if success else f"Échec : {msg[:60]}")
+@ 283 0 2
+            if success:
+                self.u_table.item(r, 0).setCheckState(Qt.Unchecked)     # un second clic ne refait que ce qui a échoué
+@ 303 1 2
+        self.h_disks = Table(["Disque", "Type", "État", "Temp.", "Usure", "Heures"], stretch_col=0,
+                             hint="Lecture des disques…")
+@ 330 0 1
+        self.h_disks.hint.setText("Windows ne donne pas l'état des disques de ce PC." if winsys.IS_WIN else "Disponible sous Windows.")
+@ 342 2 1
+            r = self.h_disks.add_row([d.get("Name"), d.get("Media"), d["state"],
+@ 346 3 1
+            self.h_disks.item(r, 2).setForeground(QColor({"Bon": C["ok"], "Inconnu": C["muted"], "Défaillant": C["bad"]}.get(d["state"], C["warn"])))
+=== malryx/gui/pages_privacy.py
+@ 3 1 1
+from PySide6.QtCore import Qt, Signal
+@ 5 1 1
+from PySide6.QtWidgets import (QCheckBox, QFileDialog, QHBoxLayout, QListWidget, QListWidgetItem, QSpinBox,
+@ 8 2 3
+from .. import cleaner, elevate, privacy, winsys
+from ..settings import norm
+from .common import Page, btn, confirm, fmt_date, info, scrolled
+@ 11 1 1
+from .widgets import Card, Hint, SelectAll, SettingRow, Table, Toggle, icon_label, label
+@ 18 0 19
+class DropList(QListWidget):
+    """Liste où l'on peut glisser des fichiers et des dossiers depuis l'Explorateur."""
+    dropped = Signal(list)
+
+    def __init__(self):
+        super().__init__()
+        self.setAcceptDrops(True)
+        self.setSelectionMode(QListWidget.ExtendedSelection)
+
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasUrls():
+            e.acceptProposedAction()
+    dragMoveEvent = dragEnterEvent
+
+    def dropEvent(self, e):
+        e.setDropAction(Qt.CopyAction); e.accept()          # jamais « déplacer » : l'Explorateur supprimerait l'original
+        self.dropped.emit([u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()])
