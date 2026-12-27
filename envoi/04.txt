@@ -1,0 +1,491 @@
+=== malryx/gui/main_window.py
+@ 431 1 2
+            winsys.set_explorer_menu(v, self._menu_command())
+            return True
+@ 434 0 1
+            return False
+@ 436 0 1
+        """Faux si l'utilisateur refuse la demande de Windows : Malryx reste alors ouvert, protection comprise."""
+@ 437 3 6
+        self.server.close()             # le nouveau Malryx attend la fermeture de celui-ci au lieu de lui passer la main
+        if not winsys.relaunch_as_admin(exe, args.replace("--minimized", "").strip()):
+            self._listen()
+            return False
+        self.quit()
+        return True
+@ 442 1 1
+        what = f"Analyse {s['mode']}"
+@ 444 5 6
+            self.notify(f"{what} terminée", f"{s['malware']} menace(s) détectée(s). Cliquez pour les traiter.", True, page="threats")
+        elif not s["cancelled"] and s["count"]:
+            self.notify(f"{what} terminée", (f"Aucune menace · {s['suspect']} élément(s) suspect(s)" if s["suspect"] else
+                                             f"Aucune menace · {s['count']} éléments analysés."), page="scan")
+        self.pages["dashboard"].add_activity(f"{what}{' (arrêtée)' if s['cancelled'] else ''} : {s['malware']} menace(s), "
+                                             f"{s['count']} éléments", "bad" if s["malware"] else "ok")
+@ 451 0 6
+        if self._asked:
+            if s["malware"] or s["suspect"]:        # ne pas remplacer les résultats que l'utilisateur doit encore traiter
+                self.pages["scan"].add_paths(self._asked)
+                self._asked = []
+            else:
+                self._ask_timer.start(400)
+@ 453 0 1
+        self.threats.refresh()
+@ 454 2 2
+        if self.stack.currentWidget() is not self.pages["dashboard"]:       # sinon _tick() vient de le faire
+            self.pages["dashboard"].refresh()
+@ 463 1 0
+@ 476 2 5
+        tray = C["bad"] if self.pending_threats else C["accent"] if on else C["muted"]
+        if tray != self._tray_color:            # seulement si elle change : l'icône était redessinée 28 000 fois par jour
+            self._tray_color = tray
+            self.tray.setIcon(QIcon(app_icon(tray, 64)))
+        if self.isVisible() and not self.isMinimized() and self.stack.currentWidget() is self.pages["dashboard"]:
+@ 483 1 1
+        if not sc.get("enabled") or self.pages["scan"].running():
+@ 485 2 5
+        now, last = datetime.now(), when(sc.get("last"))
+        if last is None or last > now:          # tout premier lancement : attendre le prochain rendez-vous
+            self.settings["schedule"] = {**sc, "last": now.isoformat(timespec="minutes")}
+            return
+        h, m = clock(sc["time"])
+@ 490 3 5
+        if due > now:
+            due -= timedelta(days=7 if sc["freq"] == "hebdomadaire" else 1)
+        # PC éteint à l'heure prévue : rattrapée dans les 12 heures (3 jours si elle est hebdomadaire). Jeu ou film : plus tard
+        if last < due and now - due < timedelta(hours=12 if sc["freq"] == "quotidienne" else 72) and not winsys.user_busy():
+            self.settings["schedule"] = {**sc, "last": now.isoformat(timespec="minutes")}
+@ 494 4 2
+            self.notify("Analyse planifiée", f"Analyse {sc['type']} en cours…", page="scan")
+            self.start_scan(sc["type"], show=False)         # en arrière-plan : la fenêtre ne passe pas devant
+@ 513 1 2
+            what, page = self._outcome(d)
+            self._alert(what, f"{d.get('threat')}\n{name} : {d.get('action')}", page=page)
+@ 515 1 1
+            dash.add_activity(f"{what} : {d.get('threat')} ({name})", "bad")
+@ 517 0 1
+            self._tick()
+@ 519 1 1
+            self._alert("Fichier suspect", f"{Path(d['path']).name}\n{(d['reasons'] or [''])[0]}", critical=False)
+@ 523 5 9
+            new = d["event"] == "connecté"
+            self.notify(d["what"], f"{d['drive']} : {d['event']}" + (" · analyse automatique" if new and self.settings["usb_autoscan"] else ""),
+                        page="devices")
+            if new:
+                QTimer.singleShot(1500, lambda: self._offer_pack(d["drive"]))
+            prot.add_live("Disque", f"{d['what']} {d['drive']}", d["event"])
+            dash.add_activity(f"{d['what']} {d['drive']} : {d['event']}")
+            if self.stack.currentWidget() is self.pages["devices"]:
+                self.pages["devices"].on_show()
+@ 530 1 1
+            self.notify("Téléphone Android", txt, page="devices")
+@ 536 1 1
+                        f"{d['package']}\n{(d['reasons'] or [''])[0]}", d["verdict"] == MALWARE, page="devices")
+@ 541 4 7
+            bad = d["verdict"] in (MALWARE, SUSPECT)
+            if bad:
+                history.add("Protection du démarrage", d, d.get("action", ""))
+            page = self._outcome(d)[1] if d["verdict"] == MALWARE else "performance"
+            self.notify("Nouveau programme au démarrage" if not bad else "Démarrage : programme dangereux" if d["verdict"] == MALWARE
+                        else "Démarrage : programme à vérifier",
+                        f"{it.get('name')} ({it.get('source')})\n{d.get('action')}", d["verdict"] == MALWARE, page=page)
+@ 550 1 1
+            self._alert("Exécution bloquée", f"{d.get('threat')}\n{name} : {d.get('action')}", page=self._outcome(d)[1])
+@ 554 0 1
+            self._tick()
+@ 562 1 1
+                        "Si ce n'est pas vous, cliquez ici.", True, page="privacy")
+@ 569 1 0
+@ 577 1 1
+                self.engine.forget()            # les verdicts rendus avant ClamAV sont réévalués
+@ 583 1 1
+                            "autres moteurs. Réglages → « Tester ClamAV ».", True, page="settings")
+@ 587 2 0
+@ 596 0 10
+    def _outcome(self, d):
+        """Menace trouvée par une protection : comptée si elle est écartée, sinon ajoutée aux menaces à traiter.
+        Renvoie (titre, page à ouvrir)."""
+        if d.get("treated"):
+            self.close_threats([d], treated=True)
+            return "Menace bloquée", "history"
+        if not d.get("behavior"):           # comportement : le fichier lui-même (PowerShell…) n'est pas une menace
+            self.threats.add([{**d, "verdict": MALWARE}])
+        return "Menace détectée", "threats"
+
+@ 599 10 16
+
+        def look():                         # vérifier un pack, c'est relire 300 Mo sur la clé : jamais dans la fenêtre
+            found = packs.find_on(drive)[:1]
+            return packs.inspect(found[0]) if found else None
+
+        def seen(inf):
+            if isinstance(inf, packs.PackError):
+                self.notify("Pack de signatures refusé", f"{drive} : {inf}", True, page="settings")
+            elif isinstance(inf, Exception):
+                self.log(f"Pack de signatures illisible sur {drive} : {inf}")
+            elif inf and inf["newer"]:
+                self.go("settings"); self.show_window()
+                self.pages["settings"].offer_pack(inf)
+        self._pack_w = FuncWorker(look)
+        self._pack_w.result.connect(seen)
+        self._pack_w.start()
+@ 612 1 1
+        self.notify("Ransomware bloqué" if d.get("suspended") else "Fichiers en danger", d["reason"], True)
+@ 623 1 0
+@ 628 2 1
+                self.close_threats([res], treated=True)         # arrêté : il ne chiffre plus rien
+@ 637 0 1
+            self.settings.allow([sus["exe"]] if sus.get("exe") else [])
+@ 638 2 0
+@ 647 1 2
+        # sans zone de notification, une fenêtre cachée ne pourrait plus être rouverte
+        if self._quitting or not self.settings["minimize_to_tray"] or not QSystemTrayIcon.isSystemTrayAvailable():
+@ 659 0 6
+        if self._cleaned:           # appelé à la fermeture, puis par Qt
+            return
+        self._cleaned = True
+        self.hide(); self.tray.hide()       # la fermeture paraît immédiate ; l'arrêt de ClamAV prend quelques secondes
+        for t in (self.timer, self.sched, self._ask_timer):
+            t.stop()
+@ 664 11 6
+        for step in (stop_all, self.rtp.stop, self.engine.save_known, self.clamav.shutdown,
+                     *((self.adb.kill_server,) if self.adb else ())):
+            try:
+                step()
+            except Exception:
+                pass
+@ 681 2 5
+_LOCK = None
+
+
+def _send(msg):
+    """Vrai si un Malryx est ouvert et a bien reçu la demande (sur un PC très chargé, elle pouvait se perdre)."""
+@ 687 3 27
+    s.write(msg.encode("utf-8"))
+    while s.bytesToWrite() and s.waitForBytesWritten(3000):
+        pass
+    sent = not s.bytesToWrite()
+    s.disconnectFromServer()
+    if s.state() != QLocalSocket.LocalSocketState.UnconnectedState:
+        s.waitForDisconnected(1000)
+    return sent
+
+
+def send_to_running(args, wait=30):
+    """Si Malryx est déjà ouvert, lui transmet la demande et renvoie True.
+
+    Dix fichiers choisis dans l'Explorateur → « Analyser avec Malryx » lancent dix Malryx en même temps : un seul s'ouvre, les
+    autres attendent qu'il soit prêt et lui passent leur fichier (avant, dix s'ouvraient, chacun avec son ClamAV de 1,2 Go)."""
+    global _LOCK
+    msg = "scan\t" + "\t".join(args.scan) if args.scan else "already" if args.minimized else "show"
+    _LOCK = QLockFile(str(data_dir("instance.lock")))
+    _LOCK.setStaleLockTime(0)           # jamais périmé tant que ce Malryx tourne
+    end = time.monotonic() + wait
+    while time.monotonic() < end:
+        if _send(msg):
+            return True
+        if _LOCK.tryLock(0) or _LOCK.error() != QLockFile.LockFailedError:
+            return False
+        time.sleep(0.2)
+    return False                        # l'autre ne répond plus : s'ouvrir quand même
+=== malryx/gui/pages_cleanup.py
+@ 7 1 2
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QHeaderView, QTabWidget, QTreeWidget, QTreeWidgetItem,
+                               QVBoxLayout, QWidget)
+@ 12 1 1
+from .widgets import Hint, SelectAll, Table, label
+@ 20 1 1
+        super().__init__(app, "Nettoyage", "Libérez de l'espace disque sans toucher à vos documents")
+@ 22 0 1
+        self.d_groups, self.jobs = [], {}
+@ 41 0 25
+    def _search(self, button, status, hint, done, fn, *args):
+        """Recherche en arrière-plan. Pendant ce temps le bouton devient « Arrêter » : ce qui a déjà été trouvé est affiché."""
+        w = self.jobs.get(button)
+        if w and w.isRunning():
+            w.cancel()
+            button.setEnabled(False); status.setText("Arrêt…")
+            return
+        text = button.text()
+        button.setText("Arrêter")
+
+        def finished(res):
+            button.setText(text); button.setEnabled(True)
+            hint.setText("" if isinstance(res, Exception) else "Rien trouvé.")
+            if isinstance(res, Exception):
+                status.setText(f"Recherche impossible : {res}")
+            else:
+                done(res)
+                if w.cancelled():
+                    status.setText(f"Recherche arrêtée avant la fin · {status.text()}")
+        w = self.jobs[button] = TaskWorker(fn, *args)
+        w.progress.connect(status.setText)
+        w.result.connect(finished)
+        status.setText("Recherche…"); hint.setText("Recherche en cours…")
+        w.start()
+
+@ 53 1 2
+        self.j_table = Table(["", "Catégorie", "Fichiers", "Taille", "Type"], stretch_col=1,
+                             hint="Cliquez sur « Analyser » pour voir la place que vous pouvez libérer.")
+@ 63 2 4
+        self.j_an.setEnabled(False); self.j_go.setEnabled(False)
+        self.j_info.setText("Analyse…"); self.j_table.hint.setText("Analyse en cours…")
+        deep = self.j_deep.isChecked()
+        self._jw = TaskWorker(lambda progress: cleaner.analyse(deep))
+@ 67 2 13
+    @staticmethod
+    def _lost(items):
+        """Avertissement si Windows ne peut pas mettre certains éléments à la Corbeille (clé USB, fichier énorme…)."""
+        lost = diskspace.lost_for_good(items)
+        if not lost:
+            return ""
+        return (f"\n\n⚠ {len(lost)} élément(s) seront supprimés DÉFINITIVEMENT, car la Corbeille ne peut pas les recevoir (trop gros, "
+                "ou sur un lecteur sans Corbeille) :\n" + "\n".join(f"• {os.path.basename(p) or p}" for p in lost[:5]) +
+                (f"\n… et {len(lost) - 5} autre(s)" if len(lost) > 5 else ""))
+
+    def _recycle(self, title, button, then, fn, *args):
+        """Corbeille en arrière-plan (la demande d'autorisation de Windows ne doit pas figer la fenêtre).
+        `fn` renvoie (nombre d'éléments supprimés, [(chemin, raison)])."""
+@ 75 2 0
+@ 78 1 3
+            self.app.log(f"{title} : {r[0]} fichier(s) supprimé(s)")
+            info(self, title, f"{r[0]} fichier(s) envoyé(s) à la Corbeille." + diskspace.explain_errors(r[1]))
+        self._rw = TaskWorker(fn, *args)
+@ 84 1 1
+            self.j_info.setText(str(res)); self.j_table.hint.setText(""); return
+@ 93 1 1
+        self.j_go.setEnabled(bool(res))
+@ 99 1 6
+        risky = [n for n in names if n in cleaner.PERSONAL]
+        if risky:
+            ask = ("\n\n⚠ " + " et ".join(risky) + " : vos fichiers qui s'y trouvent encore ne pourront plus être récupérés.") + ask
+        if not names:
+            info(self, "Nettoyage", "Cochez d'abord les catégories à nettoyer."); return
+        if not confirm(self, "Nettoyage", f"Supprimer définitivement les fichiers de {len(names)} catégorie(s) ?{ask}", "Nettoyer", bool(risky)):
+@ 118 2 2
+                            "Téléchargements, Images, Vidéos et Musique. Le plus ancien de chaque groupe est conservé. "
+                            "Double-cliquez sur un fichier pour ouvrir son emplacement.", muted=True, wrap=True)
+@ 130 1 4
+        self.d_hint = Hint(self.d_tree, "Cliquez sur « Rechercher » pour trouver les fichiers en double.")
+        hh = self.d_tree.header(); hh.setStretchLastSection(False)
+        hh.setSectionResizeMode(QHeaderView.ResizeToContents); hh.setSectionResizeMode(0, QHeaderView.Stretch)
+        self.d_tree.setTextElideMode(Qt.ElideMiddle)        # chemin trop long : le nom du fichier reste visible
+@ 133 0 1
+        self.d_tree.itemDoubleClicked.connect(lambda it, _: it.data(0, Qt.UserRole) and winsys.open_location(it.data(0, Qt.UserRole)))
+@ 138 1 0
+@ 141 1 1
+            self.dup_roots = winsys.unique_dirs((self.dup_roots or diskspace.user_roots()) + [Path(d)])
+@ 145 4 3
+        if self.d_an not in self.jobs or not self.jobs[self.d_an].isRunning():
+            self.d_tree.clear(); self.d_go.setEnabled(False)
+        self._search(self.d_an, self.d_info, self.d_hint, self._dup_list, diskspace.find_duplicates, self.dup_roots)
+@ 151 5 4
+        self.d_groups = groups
+        self.d_tree.clear()
+        self.d_info.setText(f"{len(groups)} groupe(s) de doublons · {H(sum(g['waste'] for g in groups))} récupérables" if groups
+                            else "Aucun doublon.")
+@ 161 6 2
+                ch = QTreeWidgetItem([f, H(g["size"]), f"{datetime.fromtimestamp(g['stamps'][f][1] / 1e9):%d/%m/%Y}"])
+                ch.setData(0, Qt.UserRole, f); ch.setData(0, Qt.UserRole + 1, f == g["keep"]); ch.setToolTip(0, f)
+@ 169 1 1
+                    ch.setForeground(0, QColor(C["ok"])); ch.setToolTip(0, f"Original conservé (le plus ancien)\n{f}")
+@ 175 2 2
+        picks, full = [], 0
+        for i, g in enumerate(self.d_groups):
+@ 178 13 30
+            sel = [k.data(0, Qt.UserRole) for k in map(top.child, range(top.childCount())) if k.checkState(0) == Qt.Checked]
+            full += len(sel) == len(g["files"])
+            if sel:
+                picks.append((g, sel))
+        n = sum(len(sel) for _, sel in picks) - full
+        if not n:
+            info(self, "Doublons", "Cochez d'abord les copies à supprimer."); return
+        msg = f"Envoyer {n} copie(s) à la Corbeille ?" + self._lost([(f, g["size"]) for g, sel in picks for f in sel])
+        if full:
+            msg += f"\n\n{full} groupe(s) étaient entièrement cochés : un exemplaire de chacun est conservé."
+        if confirm(self, "Doublons", msg, "Supprimer", "DÉFINITIVEMENT" in msg):
+            self._recycle("Doublons", self.d_go, self._dup_prune, self._dup_delete, picks)
+
+    @staticmethod
+    def _dup_delete(picks, progress):
+        """Chaque copie est comparée une dernière fois juste avant : un fichier modifié depuis la recherche n'est pas supprimé."""
+        progress("Dernière vérification…")
+        safe, kept = diskspace.still_duplicates(picks)
+        ok, errors = diskspace.recycle_all(safe, progress)
+        whole = {f for g, sel in picks if len(sel) == len(g["files"]) for f in sel}
+        return ok, errors + [(f, "modifié ou déplacé depuis la recherche : conservé") for f in kept if f not in whole]
+
+    def _dup_prune(self):
+        """Retire de la liste ce qui vient d'être supprimé, sans tout rechercher une seconde fois."""
+        groups = []
+        for g in self.d_groups:
+            left = [f for f in g["files"] if os.path.lexists(f)]
+            if len(left) > 1:
+                groups.append({**g, "files": left, "keep": left[0], "waste": g["size"] * (len(left) - 1)})
+        self._dup_list(groups)
+@ 204 1 2
+        self.b_table = Table(["", "Fichier", "Taille", "Dernière utilisation"], stretch_col=1, path_col=1,
+                             hint="Cliquez sur « Rechercher » pour trouver ce qui prend le plus de place.")
+@ 212 5 2
+        self._search(self.b_an, self.b_info, self.b_table.hint, self._big_list, diskspace.find_big_files, None,
+                     (100, 500, 1024)[self.b_min.currentIndex()])
+@ 219 3 0
+@ 229 1 2
+        self.b_info.setText(f"{len(res)} fichier(s) · {H(sum(f['size'] for f in res))} · en orange : inutilisés depuis plus d'un an" if res
+                            else "Aucun fichier de cette taille.")
+@ 233 2 7
+        if not sel:
+            info(self, "Gros fichiers", "Cochez d'abord les fichiers à supprimer."); return
+        lost = self._lost([(f["path"], f["size"]) for f in sel])
+        if confirm(self, "Gros fichiers", f"Envoyer {len(sel)} fichier(s) ({H(sum(f['size'] for f in sel))}) à la Corbeille ?{lost}",
+                   "Supprimer", bool(lost)):
+            self._recycle("Gros fichiers", self.b_go, lambda: self._big_list(
+                [f for _, f in self.b_table.all_data() if os.path.lexists(f["path"])]), diskspace.recycle_all, [f["path"] for f in sel])
+@ 238 1 3
+        if not sel:
+            info(self, "Ouvrir l'emplacement", "Cliquez d'abord sur une ligne du tableau.")
+        elif os.path.lexists(sel[0][1]["path"]):
+@ 240 0 2
+        else:
+            info(self, "Ouvrir l'emplacement", "Cet élément n'est pas un fichier du disque (clé de registre) ou n'existe plus.")
+@ 252 1 2
+        self.l_table = Table(["", "Type", "Emplacement", "Taille", "Inutilisé depuis"], stretch_col=2, path_col=2,
+                             hint="Cliquez sur « Rechercher » pour trouver ce que vos anciens logiciels ont laissé.")
+@ 262 4 1
+        self._search(self.l_an, self.l_info, self.l_table.hint, self._left_list, diskspace.find_leftovers)
+@ 268 3 0
+@ 277 1 1
+                            "comme appartenant à un logiciel désinstallé." if res else "Aucun reste de désinstallation.")
+@ 281 2 5
+        if not sel:
+            info(self, "Restes de désinstallation", "Cochez d'abord les éléments à supprimer."); return
+        lost = self._lost([(i["path"], i["size"]) for i in sel if i["kind"] == "dossier"])
+        if confirm(self, "Restes de désinstallation", f"Supprimer {len(sel)} élément(s) ?\n"
+                   f"Les dossiers vont à la Corbeille et les clés de registre sont exportées dans le dossier de Malryx.{lost}", "Supprimer", True):
+@ 286 1 1
+            self._lw2.result.connect(lambda r: self._left_done(sel, r)); self._lw2.start()
+@ 288 1 1
+    def _left_done(self, sel, r):
+@ 292 0 3
+        gone = {i["path"] for i in sel} - {p for p, _ in r[1]}
+        self._left_list([i for _, i in self.l_table.all_data() if i["path"] not in gone])
+        self.app.log(f"Restes de désinstallation : {r[0]} élément(s) supprimé(s)")
+@ 293 4 0
+=== malryx/gui/pages_dashboard.py
+@ 6 1 2
+from .. import appupdate, packs, quarantine, webprotect
+from ..settings import SENSITIVITY, clock, when
+@ 18 1 1
+    h, m = clock(sc["time"])
+@ 49 1 1
+        self.threat_btn = btn("Analyse rapide", "zap", slot=lambda: app.start_scan("rapide"))
+@ 51 0 1
+        self.threat_btn.setToolTip("Seulement les menaces : mémoire, démarrage, registre et dossiers à risque")
+@ 57 0 2
+        self.new_ver = btn("", "download", "Primary", slot=lambda: app.go("settings")); self.new_ver.hide()
+        self.body.addWidget(self.new_ver, 0, Qt.AlignLeft)
+@ 104 1 1
+        c3.lay.addWidget(btn("Voir l'historique", slot=lambda: app.go("history")))
+@ 145 0 2
+        elif self.app.pending_threats:
+            self.app.show_threats()
+@ 146 1 1
+            self.app.go("scan")
+@ 161 0 1
+        last, until = when(st["last_scan"]), when(s["realtime_until"])
+@ 163 0 2
+            if until and until - datetime.now() < timedelta(days=1):
+                title, sub = "Protection en pause", f"Elle reprendra toute seule à {until:%H:%M}."
+@ 164 3 4
+            state, title, sub = "bad", f"{pending} menace(s) à traiter", "Cliquez sur « Traiter les menaces » pour les mettre en quarantaine."
+        elif last is None or datetime.now() - last > timedelta(days=14):
+            state, title, sub = "warn", "Analyse recommandée", ("Aucune analyse depuis plus de 14 jours." if last else
+                                                                "Votre ordinateur n'a pas encore été analysé.") + " La protection en temps réel est active."
+@ 170 0 4
+        scan = getattr(a, "pages", {}).get("scan")          # absente pendant la création de la fenêtre
+        sus = scan.to_check() if hasattr(scan, "to_check") else 0
+        if sus:
+            sub += f"  {sus} élément(s) suspect(s) attendent votre décision."
+@ 172 1 2
+            sub += f"  Dernier bilan du PC : {fmt_date(ps['last']).lower()}, " + (f"{ps['problems']} problème(s) à résoudre." if ps["problems"]
+                                                                                 else "aucun problème.")
+@ 177 4 8
+        hero = "HeroBad" if state == "bad" else "Hero"
+        if hero != self.hero.objectName():      # recalculer les styles coûte cher : seulement si l'état change
+            self.hero.setObjectName(hero)
+            self.hero.style().unpolish(self.hero); self.hero.style().polish(self.hero)
+        ver = appupdate.newer(s)
+        self.new_ver.setText(f"  Malryx {ver} est disponible"); self.new_ver.setVisible(bool(ver))
+        self.fix_btn.setVisible(state in ("off", "bad") or sus > 0)
+        self.fix_btn.setText("Activer la protection" if state == "off" else "Traiter les menaces" if state == "bad" else "Voir les suspects")
+@ 188 1 0
+@ 193 2 1
+        self.d_quar.setText(f"{quarantine.count()} élément(s) en quarantaine")
+@ 201 1 0
+@ 212 2 1
+        self.e["heur"].set(f"Sensibilité {SENSITIVITY.get(s['sensitivity'], 'normale')}", C["ok"])
+=== malryx/gui/pages_devices.py
+@ 2 1 2
+from PySide6.QtWidgets import (QCheckBox, QGridLayout, QHBoxLayout, QListWidget, QListWidgetItem, QProgressBar, QSizePolicy, QStackedWidget,
+                               QVBoxLayout, QWidget)
+@ 8 2 3
+from .widgets import Card, EmptyState, Hint, SelectAll, Table, label
+from .pages_scan import duration
+from .workers import AndroidScanWorker, FuncWorker, TaskWorker
+@ 18 1 1
+        super().__init__(app, "Appareils", "Analysez les téléphones Android et les clés USB connectés à ce PC")
+@ 21 1 2
+        self.devs, self.results, self.infos = [], [], {}
+        self.head_actions.addWidget(btn("Actualiser", "refresh", slot=lambda: self.refresh_devices(True)))
+@ 26 1 1
+        self.phones = QListWidget(); self.phones.setMinimumHeight(150); self.no_phone = Hint(self.phones, "Recherche…")
+@ 30 1 2
+        self.usb = QListWidget(); self.usb.setMinimumHeight(110); self.no_usb = Hint(self.usb, "Recherche…")
+        self.usb.setSelectionMode(QListWidget.ExtendedSelection)
+@ 47 2 6
+        self.d_title = label("", "Section", wrap=True); self.d_title.setStyleSheet("font-size:15pt;font-weight:700")
+        top.addWidget(self.d_title, 1)
+        self.a_scan = btn("  Analyser le téléphone", "search", "Primary", slot=self._scan_phone)
+        self.a_stop = btn("Arrêter", "stop", "Danger", slot=self._stop)
+        self.a_stop.hide()
+        top.addWidget(self.a_stop); top.addWidget(self.a_scan)
+@ 50 1 1
+        g = QGridLayout(); g.setHorizontalSpacing(16)
+@ 56 1 2
+            lab.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)       # n° de série très long en Wi-Fi : n'élargit pas la page
+            g.addWidget(lab, (i // 3) * 2 + 1, i % 3); g.setColumnStretch(i % 3, 1)
+@ 58 1 0
+@ 61 6 1
+        info_c.lay.addWidget(self.o_sys); info_c.lay.addWidget(self.o_sto)
+@ 68 1 1
+        self.p_lab = label("", muted=True, wrap=True)
+@ 78 0 2
+        h = QHBoxLayout(); h.addStretch()
+        res.lay.addLayout(h)
+@ 82 1 2
+        self.un_btn = btn("Désinstaller", "trash", "Danger", slot=self._uninstall)
+        h.addWidget(self.un_btn)
+@ 96 1 2
+    def refresh_devices(self, full=False):
+        """Liste des appareils. Les informations d'un téléphone ne sont demandées qu'à son branchement (ou par « Actualiser »)."""
+@ 99 0 4
+        if full is True:
+            self.infos = {}
+        adb, infos = self.app.adb, self.infos
+
+@ 101 2 2
+            if adb and winsys.adb_plugged() is not False:       # aucun téléphone branché : adb n'est même pas lancé
+                for d in adb.devices():
+@ 104 1 3
+                        if d["serial"] not in infos:
+                            infos[d["serial"]] = adb.device_info(d["serial"])
+                        d.update(infos[d["serial"]])
+@ 106 0 2
+            for gone in infos.keys() - {d["serial"] for d in devs}:
+                del infos[gone]
+@ 116 3 3
+        row = self.phones.currentRow()
+        cur = self.devs[row]["serial"] if 0 <= row < len(self.devs) else None       # même un téléphone pas encore autorisé
+        rows = []
+@ 121 2 1
+                rows.append(("phone", C["ok"], f"{d.get('fabricant', '').capitalize()} {d.get('modele', d['model'])}\nAndroid {d.get('android', '?')}"))

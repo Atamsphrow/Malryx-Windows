@@ -1,0 +1,568 @@
+=== malryx/execguard.py
+@ 44 0 3
+# Chaque règle : des motifs qui doivent se suivre dans la commande, chacun cherché une seule fois après le précédent. En une seule
+# expression (« certutil.*-urlcache.*http »), une commande piégée de 32 000 caractères figeait Malryx deux minutes.
+_PS = r"\b(powershell|pwsh)\b"
+@ 45 1 1
+    ((_PS, r"\s[-/](e|ec|en|enc|enco|encod|encode|encoded|encodedcommand)\s+[a-z0-9+/=]{80,}"),
+@ 47 1 1
+    ((_PS, r"downloadstring|downloadfile|downloaddata|invoke-webrequest|\biwr\b|net\.webclient|start-bitstransfer"),
+@ 49 13 14
+    ((_PS, r"invoke-expression|\biex\b"), "PowerShell exécute du code dynamique", 30),
+    ((_PS, r"\s[-/]w(i[a-z]{0,10})?\s+(h[a-z]{0,5}|1)\b"), "PowerShell en fenêtre cachée", 15),
+    ((r"\bmshta(\.exe)?[\"']?\s+[\"']?(https?:|javascript:|vbscript:)",), "mshta exécute du code distant", 80),
+    ((r"\bregsvr32\b", r"[-/]i:\s*https?:"), "regsvr32 charge un script distant (Squiblydoo)", 80),
+    ((r"\brundll32\b", r"javascript:|mshtml,runhtmlapplication"), "rundll32 exécute du JavaScript", 80),
+    ((r"\bcertutil\b", r"[-/](urlcache|verifyctl)\b", r"https?:"), "certutil télécharge un fichier", 60),
+    ((r"\bcertutil\b", r"[-/]decode(hex)?\b"), "certutil décode une charge cachée", 40),
+    ((r"\bbitsadmin\b", r"/(transfer|addfile)\b"), "bitsadmin télécharge un fichier", 45),
+    ((r"\bvssadmin\b", r"\bdelete\s+shadows"), "suppression des clichés instantanés (ransomware)", 90),
+    ((r"\bwmic\b", r"\bshadowcopy\b", r"\bdelete\b"), "suppression des clichés instantanés (ransomware)", 90),
+    ((r"\bwin32_shadowcopy\b", r"\bdelete\b|\bremove-(wmi|cim)"), "suppression des clichés instantanés (ransomware)", 90),
+    ((r"\bbcdedit\b", r"recoveryenabled\s+no|bootstatuspolicy\s+ignoreallfailures"), "désactivation de la récupération Windows (ransomware)", 90),
+    ((r"\bwbadmin\b", r"\bdelete\s+(catalog|systemstatebackup|backup)"), "suppression des sauvegardes (ransomware)", 90),
+    ((r"set-mppreference", r"-disable(realtimemonitoring|behaviormonitoring|ioavprotection|scriptscanning)[\s:]+(\$?true|1)\b"),
+@ 63 5 6
+    ((r"(add|set)-mppreference", r"-exclusion(path|process|extension)"), "ajout d'une exclusion Windows Defender", 60),
+    ((r"\bwevtutil(\.exe)?[\"']?\s+(cl|clear-log)\b",), "effacement des journaux Windows", 60),
+    ((r"\bnetsh\b", r"advfirewall\s+set\s+\w+\s+state\s+off|firewall\s+set\s+opmode\s+disable"), "désactivation du pare-feu", 70),
+    ((r"\breg(\.exe)?[\"']?\s+add\s", r"\\(run|runonce)\b", r"\\(appdata|temp|public|programdata)\\"),
+     "persistance au démarrage depuis un dossier temporaire", 45),
+    ((r"\bschtasks\b", r"/create\b", r"\\(appdata|temp|public)\\"), "tâche planifiée depuis un dossier temporaire", 45),
+@ 69 1 1
+_RULES = [(tuple(re.compile(p, re.I) for p in steps), label, pts) for steps, label, pts in RULES]
+@ 72 5 14
+def suspicious(cmd):
+    """[(explication, points)] : techniques d'attaque reconnues dans une ligne de commande."""
+    found = []
+    for steps, label, pts in _RULES:
+        pos = 0
+        for rx in steps:
+            m = rx.search(cmd, pos)
+            if not m:
+                break
+            pos = m.end()
+        else:
+            if label not in [x for x, _ in found]:
+                found.append((label, pts))
+    return found
+@ 79 2 29
+_ARG = re.compile(r'"([^"]+)"|([^\s"]+)')
+_SCRIPT = re.compile("(?:" + "|".join(re.escape(e) for e in SCRIPT_EXT) + r")\b", re.I)
+
+
+def scripts(cmd, limit=200):
+    """Scripts nommés dans une ligne de commande : « wscript "C:\\Mes documents\\x.vbs" », « powershell "& 'C:\\x.ps1' -a" »."""
+    for m in _ARG.finditer(cmd):
+        end = max((x.end() for x in _SCRIPT.finditer(m.group(1) or m.group(2))), default=0)
+        if end:
+            arg = (m.group(1) or m.group(2))[:end]
+            for name in dict.fromkeys((arg.lstrip(" '&("), arg.split()[-1].lstrip("'&("))):
+                yield name
+                limit -= 1
+            if limit <= 0:
+                return
+
+
+# dossiers de Windows où n'importe quel programme peut écrire : ils n'inspirent aucune confiance
+_OPEN = ("\\temp\\", "\\tasks\\", "\\tracing\\", "\\spool\\drivers\\color\\", "\\debug\\wia\\", "\\microsoft\\crypto\\rsa\\")
+_TRUSTED = tuple({(os.environ.get(v) or d).lower().rstrip("\\") + "\\" for v, d in (
+    ("SystemRoot", "c:\\windows"), ("ProgramFiles", "c:\\program files"), ("ProgramW6432", "c:\\program files"),
+    ("ProgramFiles(x86)", "c:\\program files (x86)"))})
+
+
+def trusted_location(exe):
+    """Windows et Program Files : il faut déjà être administrateur pour y écrire, le programme n'est donc pas retenu à
+    chaque lancement (l'analyse, elle, vérifie tous les processus actifs)."""
+    low = (exe or "").lower()
+    return low.startswith(_TRUSTED) and not any(d in low for d in _OPEN)
+@ 89 0 1
+        self.held = {}              # processus suspendus le temps de leur analyse
+@ 94 1 1
+    def decide(self, exe, cmdline="", parent_name="", parent_exe="", cwd=""):
+@ 97 1 0
+@ 106 3 2
+            for label, pts in suspicious(cmd):
+                score += pts; reasons.append(label)
+@ 112 1 1
+            if not trusted_location(exe):
+@ 116 2 2
+                for script in scripts(cmd):
+                    script = os.path.join(cwd, script)
+@ 151 7 1
+            except psutil.NoSuchProcess:
+@ 159 0 16
+            except psutil.AccessDenied:         # programme lancé en administrateur
+                action = "détecté, mais Windows n'a pas laissé Malryx l'arrêter"
+        # un interpréteur de Windows détourné (behavior) est seulement arrêté ; un fichier malveillant est aussi isolé
+        file = None if res.get("behavior") else res.get("path")
+        res["treated"] = not action.startswith("détecté")
+        if file and os.path.isfile(file):
+            if self.settings["auto_quarantine"]:
+                try:
+                    quarantine.quarantine(file, res)
+                    action += " + quarantaine"
+                    res["treated"] = True
+                except (OSError, ValueError) as e:
+                    action += f" (quarantaine impossible : {quarantine.explain(e)})"
+                    res["treated"] = False
+            else:
+                res["treated"] = False
+@ 160 1 0
+@ 170 1 1
+        return self.settings["exec_guard"] and not trusted_location(exe_low)
+@ 186 1 2
+            if self.stop_evt.is_set():
+                return
+@ 188 1 2
+                p.suspend()
+                self.held[pid] = p
+@ 192 1 1
+                cmd = subprocess.list2cmdline(p.cmdline())      # les guillemets sont nécessaires : « Mon script.ps1 »
+@ 195 1 5
+            try:
+                cwd = p.cwd() if name in SCRIPT_HOSTS else ""       # « wscript facture.vbs », lancé depuis Téléchargements
+            except (psutil.Error, OSError):
+                cwd = ""
+            block, res = self.decide(exe, cmd, parent_name, cwd=cwd)
+@ 198 5 3
+            elif res["verdict"] == SUSPECT:
+                res["action"] = "autorisé (suspect)"
+                self.emit("exec_suspect", res)
+@ 206 4 0
+@ 211 0 2
+        finally:                    # quoi qu'il arrive, un programme non bloqué est relancé
+            self._release(pid)
+@ 212 1 9
+    def _release(self, pid):
+        p = self.held.pop(pid, None)
+        if p:
+            try:
+                p.resume()
+            except (psutil.Error, OSError):
+                pass
+
+    def _loop(self, stop):
+@ 214 1 1
+        while not stop.wait(0.03):
+@ 218 1 1
+                stop.wait(0.5); continue
+@ 222 1 0
+@ 234 0 1
+        t0 = time.monotonic()
+@ 235 2 3
+        if block:       # au-delà de 3 s le pilote n'attend plus la réponse : le programme tourne déjà, il faut l'arrêter
+            in_time = time.monotonic() - t0 < 2.5
+            threading.Thread(target=self._block, args=(pid, res, in_time), daemon=True).start()
+@ 243 1 1
+        self.stop_evt = threading.Event()
+@ 251 1 1
+            threading.Thread(target=self._loop, args=(self.stop_evt,), daemon=True, name="execguard").start()
+@ 260 0 2
+        for pid in list(self.held):         # Malryx se ferme : aucun programme ne doit rester figé
+            self._release(pid)
+=== malryx/gui/common.py
+@ 1 0 1
+import webbrowser
+@ 5 1 1
+from PySide6.QtWidgets import (QDialog, QHBoxLayout, QLabel, QListWidget, QPushButton, QScrollArea, QVBoxLayout, QWidget,
+@ 8 0 2
+from ..cleaner import human
+from ..settings import when
+@ 12 0 6
+def scrolled(w):
+    """Occupe toute la place disponible, et défile si elle manque (petit écran, ou affichage de Windows agrandi à 150 %)."""
+    sa = QScrollArea(); sa.setWidgetResizable(True); sa.setWidget(w)
+    return sa
+
+
+@ 13 1 1
+    def __init__(self, app, title, sub=""):
+@ 34 6 1
+        outer.addWidget(scrolled(inner))
+@ 60 10 18
+    d = when(iso)
+    if d is None:
+        return str(iso)
+    days = (datetime.now().date() - d.date()).days          # en jours du calendrier : hier 23 h n'est pas « aujourd'hui »
+    return f"Aujourd'hui à {d:%H:%M}" if days == 0 else f"Hier à {d:%H:%M}" if days == 1 else f"{d:%d/%m/%Y à %H:%M}"
+
+
+def choose(parent, title, text, options, danger=False):
+    """Question à plusieurs réponses. Renvoie le numéro de la réponse, ou None si l'utilisateur annule."""
+    box = QMessageBox(parent)
+    box.setWindowTitle(title)
+    box.setText(text)
+    box.setIcon(QMessageBox.Warning if danger else QMessageBox.Question)
+    buttons = [box.addButton(o, QMessageBox.AcceptRole) for o in options]
+    cancel = box.addButton("Annuler", QMessageBox.RejectRole)
+    box.setEscapeButton(cancel); box.setDefaultButton(cancel if danger else buttons[0])
+    box.exec()
+    return buttons.index(box.clickedButton()) if box.clickedButton() in buttons else None
+@ 83 0 16
+def pick(parent, title, text, items, action):
+    """Liste où choisir des éléments. Renvoie ceux qui sont sélectionnés quand l'utilisateur valide, sinon []."""
+    d = QDialog(parent)
+    d.setWindowTitle(title); d.setMinimumWidth(440)
+    v = QVBoxLayout(d); v.setContentsMargins(22, 20, 22, 20); v.setSpacing(12)
+    v.addWidget(label(text, wrap=True))
+    box = QListWidget(); box.setSelectionMode(QListWidget.ExtendedSelection); box.addItems(items)
+    v.addWidget(box)
+    row = QHBoxLayout(); row.addStretch()
+    go = btn(action, obj="Primary", slot=d.accept); go.setEnabled(False)
+    box.itemSelectionChanged.connect(lambda: go.setEnabled(bool(box.selectedItems())))
+    row.addWidget(go); row.addWidget(btn("Fermer", slot=d.reject))
+    v.addLayout(row)
+    return [i.text() for i in box.selectedItems()] if d.exec() else []
+
+
+@ 152 2 2
+                       ("Taille", human(r["size"]) if r.get("size") else "—"),
+                       ("Détecté le", fmt_date(r.get("time") or r.get("date") or "—")), ("Action", r.get("action"))):
+@ 162 1 1
+        reasons = QPlainTextEdit("\n".join("• " + x for x in r.get("reasons") or []))
+@ 168 2 2
+            bar.addWidget(btn("Voir sur VirusTotal", "eye",
+                              slot=lambda: webbrowser.open(f"https://www.virustotal.com/gui/file/{r['sha256']}")))
+@ 184 1 1
+        self.setWindowTitle("Malryx – Ransomware")
+@ 198 1 1
+        sus = self.suspended = data.get("suspended") or []
+@ 211 0 1
+            bar.addWidget(btn("Fermer", slot=self.reject))
+@ 218 0 5
+    def reject(self):
+        """Fermer sans choisir laisserait le programme figé pour toujours."""
+        if not self.suspended:
+            super().reject()
+
+=== malryx/gui/main_window.py
+@ 3 0 1
+import time
+@ 6 1 1
+from PySide6.QtCore import QEvent, QLockFile, QObject, QSize, Qt, QTimer, Signal
+@ 9 2 2
+from PySide6.QtWidgets import (QAbstractSpinBox, QApplication, QButtonGroup, QComboBox, QFrame, QHBoxLayout, QMainWindow, QMenu,
+                               QPushButton, QStackedWidget, QSystemTrayIcon, QVBoxLayout, QWidget)
+@ 12 1 1
+from .. import appupdate, crashlog, history, paths, winsys
+@ 15 1 1
+from ..engine import MALWARE, SUSPECT, Engine
+@ 20 3 2
+from ..settings import Settings, clock, when
+from .common import ErrorPage, RansomwareDialog, choose, info, scrolled
+@ 37 1 1
+from .theme import C, icon
+@ 39 1 1
+from .workers import FuncWorker, TaskWorker, stop_all
+@ 76 0 14
+class WheelGuard(QObject):
+    """La molette fait défiler la page : elle ne change plus un réglage parce que la souris passait au-dessus."""
+    def watch(self, root):
+        for w in root.findChildren(QComboBox) + root.findChildren(QAbstractSpinBox):
+            w.setFocusPolicy(Qt.StrongFocus)            # par défaut, la molette suffit à les activer
+            w.installEventFilter(self)
+
+    def eventFilter(self, w, e):
+        if e.type() == QEvent.Wheel and not w.hasFocus():
+            e.ignore()                                  # transmise à la page
+            return True
+        return False
+
+
+@ 92 1 1
+        self.threats = history.OpenThreats(self.settings)
+@ 96 1 1
+        self._quitting = self._cleaned = False
+@ 99 0 6
+        self._inited = self._audited = self._watched = False
+        self._minutes = 0
+        self._told, self._tray_color, self._click_page = [], None, "history"
+        self._asked = []                # fichiers demandés depuis l'Explorateur, pas encore analysés
+        self._ask_timer = QTimer(self); self._ask_timer.setSingleShot(True); self._ask_timer.timeout.connect(self._scan_asked)
+        self._uw = None
+@ 104 1 1
+        self._fit_screen()
+@ 109 0 3
+        if self.settings["realtime_until"]:             # simple pause : un redémarrage y met fin
+            self.settings.data["realtime_until"] = None
+            self.settings["realtime"] = True
+@ 121 2 1
+        self.sched = QTimer(self); self.sched.timeout.connect(self._minute); self.sched.start(60_000)
+@ 125 1 1
+            self.ask_scan(scan_paths)
+@ 135 1 0
+@ 144 1 1
+        side = QFrame(); side.setObjectName("Sidebar")
+@ 171 0 1
+        side = scrolled(side); side.setFixedWidth(232); side.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+@ 186 1 0
+@ 195 0 1
+        self.wheel = WheelGuard(self); self.wheel.watch(self.stack)
+@ 197 0 8
+    @property
+    def pending_threats(self):
+        return len(self.threats)
+
+    def close_threats(self, results, treated=False):
+        """Menaces neutralisées (treated) ou autorisées. Peut être appelé depuis un autre fil."""
+        self.threats.close(results, treated)
+
+@ 207 1 0
+@ 214 1 29
+        """Au premier plan, sans perdre l'affichage agrandi."""
+        self.setWindowState(self.windowState() & ~Qt.WindowMinimized)
+        self.show(); self.raise_(); self.activateWindow()
+
+    def _fit_screen(self, screen=None):
+        """Petit portable, ou affichage de Windows agrandi à 150 % : la fenêtre dépassait, et les boutons du bas étaient hors de l'écran."""
+        area = (screen or self.screen()).availableGeometry()
+        w, h = area.width() - 16, area.height() - 48        # place des bords et de la barre de titre
+        self.setMinimumSize(min(1080, w), min(640, h))
+        if self.isMaximized():
+            return
+        w, h = min(self.width(), w), min(self.height(), h)
+        self.resize(w, h)
+        if screen is None:                  # à l'ouverture seulement : pas quand on la déplace d'un écran à l'autre
+            self.move(area.x() + (area.width() - w) // 2, area.y() + max(0, (area.height() - h - 40) // 2))
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        if not self._watched:
+            self._watched = True
+            self.windowHandle().screenChanged.connect(self._fit_screen)
+        self._tick()
+        self._first_audit()
+
+    def _first_audit(self):
+        """Score de sécurité : calculé à la première ouverture, pas pendant le démarrage de Windows (PowerShell est lent)."""
+        if self._inited and self.isVisible() and not self._audited:
+            self._audited = True
+            QTimer.singleShot(4000, self.pages["tools"].run_audit)
+@ 223 1 1
+        m.addAction(QAction("Analyse rapide", self, triggered=lambda: self.start_scan("rapide")))
+@ 232 1 1
+        self.tray.messageClicked.connect(self._clicked)
+@ 235 0 7
+    def _clicked(self):
+        if self._click_page == "threats":
+            self.show_threats()
+        else:
+            self.go(self._click_page)
+        self.show_window()
+
+@ 238 2 4
+    def notify(self, title, msg, critical=False, page="history"):
+        """page : celle qui s'ouvre en cliquant sur la notification. Rien pendant un jeu ou un film, sauf danger."""
+        if critical or self.settings["notifications"] and not winsys.user_busy():
+            self._click_page = page
+@ 242 0 10
+    def _alert(self, title, msg, critical=True, page="history"):
+        """Détection : au plus trois notifications par quart de minute. Windows les affiche une par une, 7 s chacune : une
+        archive de 200 malwares décompressée en remplirait l'écran pendant vingt minutes."""
+        now = time.monotonic()
+        self._told = [t for t in self._told if now - t < 15] + [now]
+        if len(self._told) <= 3:
+            self.notify(title, msg, critical, page)
+        elif len(self._told) == 4:
+            self.notify("Plusieurs détections", "D'autres éléments viennent d'être trouvés : cliquez pour les voir.", critical)
+
+@ 244 1 7
+        self.server, self._calls = QLocalServer(self), {}
+        # même utilisateur seulement ; et si Malryx est administrateur, l'Explorateur (qui ne l'est pas) peut encore lui parler
+        self.server.setSocketOptions(QLocalServer.UserAccessOption)
+        self.server.newConnection.connect(self._remote)
+        self._listen()
+
+    def _listen(self):
+@ 247 1 0
+@ 250 3 20
+        """Demandes d'un autre Malryx, lues sans bloquer la fenêtre. Une demande est complète quand l'autre raccroche."""
+        while c := self.server.nextPendingConnection():
+            self._calls[c] = b""
+            c.readyRead.connect(lambda c=c: self._hear(c))
+            c.disconnected.connect(lambda c=c: self._hang_up(c))
+            self._hear(c)
+            if c.state() == QLocalSocket.LocalSocketState.UnconnectedState:
+                self._hang_up(c)
+
+    def _hear(self, c):
+        if c in self._calls:
+            self._calls[c] += bytes(c.readAll())
+
+    def _hang_up(self, c):
+        self._hear(c)
+        data = self._calls.pop(c, None)
+        if data is None:                # déjà traitée
+            return
+        c.deleteLater()
+        msg = data.decode("utf-8", "ignore")
+@ 254 1 1
+            self.ask_scan([p for p in msg.split("\t")[1:] if p])
+@ 257 1 1
+        elif msg == "show":
+@ 260 0 15
+    def ask_scan(self, paths_):
+        """Clic droit → « Analyser avec Malryx » : l'Explorateur envoie un message par fichier choisi, regroupés ici."""
+        self._asked += [p for p in paths_ if p not in self._asked]
+        self._ask_timer.start(400)
+
+    def _scan_asked(self):
+        page = self.pages["scan"]
+        if not self._asked:
+            return
+        if page.running():
+            self.notify("Analyse en cours", f"{len(self._asked)} élément(s) seront analysés juste après.", page="scan")
+            return                      # after_scan() reprendra la demande
+        asked, self._asked = self._asked, []
+        self.start_scan("personnalisée", asked)
+
+@ 262 6 0
+@ 275 1 0
+@ 278 0 4
+        try:
+            self._repair_commands()
+        except OSError:
+            pass
+@ 289 0 10
+    def _repair_commands(self):
+        """Malryx.exe déplacé dans un autre dossier : le démarrage automatique et le clic droit visaient encore l'ancien."""
+        if not (paths.FROZEN and winsys.IS_WIN):
+            return
+        for read, write in ((winsys.autostart_command, lambda: winsys.set_autostart(True, *self._self_command())),
+                            (winsys.explorer_command, lambda: winsys.set_explorer_menu(True, self._menu_command()))):
+            cmd = read() or ""
+            if cmd.startswith('"') and not os.path.exists(cmd.split('"')[1]):
+                write()
+
+@ 309 1 0
+@ 316 0 1
+        self._inited = True
+@ 318 1 11
+        self._first_audit()
+
+    def _minute(self):
+        self._minutes += 1
+        self._end_pause()
+        self._clam_watchdog()
+        self._check_schedule()
+        if self._minutes % 10 == 0:
+            self.engine.save_known()        # programmes déjà vérifiés : gardés même si le PC s'éteint brutalement
+        if self._minutes % 60 == 0:
+            self._maybe_auto_update()       # Malryx peut rester ouvert plusieurs jours
+@ 321 1 1
+        """Mises à jour automatiques : seulement si une connexion autorisée (Wi-Fi) est disponible, une fois par jour."""
+@ 324 4 6
+        if appupdate.due(self.settings):
+            self.check_app_update()
+        last = when(self.settings["stats"].get("last_update"))
+        tried = getattr(self, "_update_tried", None)        # serveurs injoignables : pas d'essai à chaque reconnexion
+        if (last is None or datetime.now() - last > timedelta(hours=24)) and (tried is None or time.monotonic() - tried > 3600):
+            self._update_tried = time.monotonic()
+@ 329 1 21
+            self.update_signatures(auto=True)
+
+    # ------------------------------------------------------------------ nouvelle version de Malryx
+    def check_app_update(self, done=None):
+        """Faux si une recherche est déjà en cours. `done` : demandée par l'utilisateur, qui verra la réponse à l'écran."""
+        if getattr(self, "_vw", None) and self._vw.isRunning():
+            return False
+        self._vw = FuncWorker(appupdate.check, self.settings)
+        self._vw.result.connect(lambda r: (self._app_checked(r, quiet=bool(done)), done and done(r)))
+        self._vw.start()
+        return True
+
+    def _app_checked(self, version, quiet=False):
+        if isinstance(version, Exception):
+            self.log(f"Recherche d'une nouvelle version de Malryx : {version}")
+        elif version and self.settings["app_update"].get("told") != version:
+            self.settings["app_update"] = {**self.settings["app_update"], "told": version}      # une seule fois par version
+            if not quiet:
+                self.notify(f"Malryx {version} est disponible", "Cliquez pour ouvrir les Réglages et la télécharger.", page="settings")
+            self.pages["dashboard"].add_activity(f"Nouvelle version de Malryx disponible : {version}")
+        self.refresh_all()
+@ 343 2 9
+    def start_scan(self, mode, paths_=(), show=True):
+        self.pages["scan"].start(mode, list(paths_), show)
+
+    def show_threats(self):
+        """Menaces en attente, avec leurs boutons de traitement."""
+        self.go("scan")
+        self.pages["scan"].show_results("Menaces à traiter", self.threats.list())
+
+    PAUSES = [("15 minutes", 15), ("1 heure", 60), ("Jusqu'au prochain démarrage", 60 * 24 * 3650), ("Sans limite", None)]
+@ 347 8 16
+        v, until = bool(v), None
+        if not v:
+            i = choose(self, "Désactiver la protection", "Votre ordinateur ne sera plus protégé en temps réel.\n"
+                       "Pendant combien de temps ?", [t for t, _ in self.PAUSES], danger=True)
+            if i is None:
+                v = True
+            elif self.PAUSES[i][1]:         # la protection revient toute seule : un oubli laissait le PC sans défense
+                until = (datetime.now() + timedelta(minutes=self.PAUSES[i][1])).isoformat(timespec="seconds")
+        if v != self.settings["realtime"] or v != self.rtp.running:
+            self.settings.data["realtime_until"] = until
+            self.settings["realtime"] = v
+            if v:
+                self._safe("protection en temps réel", self.rtp.start)
+                if self.settings["exec_guard"] or self.settings["behavior_guard"]:
+                    self._safe("protection à l'exécution", self.execguard.start)
+            else:
+@ 358 4 2
+            self.log(f"Protection en temps réel {'activée' if v else 'désactivée'}" + (f" jusqu'au {until}" if until else ""))
+        self.tray_rt.setChecked(v)
+@ 363 0 8
+        if self.stack.currentWidget() is self.pages["protection"]:
+            self.pages["protection"].on_show()
+
+    def _end_pause(self):
+        until = when(self.settings["realtime_until"])
+        if until and datetime.now() >= until and not self.settings["realtime"]:
+            self.set_realtime(True)
+            self.notify("Protection réactivée", "La pause demandée est terminée : votre ordinateur est de nouveau protégé.", page="protection")
+@ 367 2 4
+        else:                       # l'arrêt peut prendre 10 secondes
+            self._cw = FuncWorker(self.clamav.stop)
+            self._cw.result.connect(lambda _: (self.engine.forget(), self.pages["settings"].on_show(), self.refresh_all()))
+            self._cw.start()
+@ 376 1 4
+    def updating(self):
+        return bool(self._uw and self._uw.isRunning())
+
+    def update_signatures(self, *_, auto=False):
+@ 381 0 2
+        if self.updating():
+            return
+@ 384 1 3
+        for b in (sp.upd_btn, sp.upd_now):
+            b.setEnabled(False)
+        sp.upd_btn.setText("Mise à jour…")
+@ 387 3 2
+        def work(progress):
+            ok, summary = sigupdate.update_all(self.clamav, self.settings, progress)
+@ 394 2 3
+        self._uw = TaskWorker(work)
+        self._uw.progress.connect(lambda m: sp.clam_info.setText(m[:160]))
+        self._uw.result.connect(lambda r: self._updated(r, auto))
+@ 398 1 1
+    def _updated(self, r, auto=False):
+@ 400 1 3
+        for b in (sp.upd_btn, sp.upd_now):
+            b.setEnabled(True)
+        sp.upd_btn.setText("Mettre à jour")
+@ 408 3 3
+        if not auto:            # la mise à jour quotidienne reste silencieuse
+            self.notify(*(("Signatures à jour", summary[:200]) if ok else
+                          ("Mise à jour impossible", (summary or "Vérifiez la connexion Internet.")[:200])), page="settings")
+@ 415 0 1
+        """Faux si Windows a refusé : l'interrupteur revient alors à sa place."""
+@ 417 0 1
+            return True
+@ 419 0 1
+            return False
+@ 427 1 1
+    def _menu_command(self):
+@ 429 1 3
+        return f'"{exe}"' if paths.FROZEN else f'"{exe}" {args.replace(" --minimized", "")}'
+
+    def set_explorer_menu(self, v):
