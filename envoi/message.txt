@@ -1,0 +1,6 @@
+Malryx 3.0.6 : analyse rapide avec mémoire des fichiers sains, corrections partout, tests automatiques
+
+Le détail est dans RELEASE_NOTES.md. Plus de 200 tests (dossier tests/) sont lancés par le build avant la compilation.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01LZPVrDs3WcjRneQ8MfuVep

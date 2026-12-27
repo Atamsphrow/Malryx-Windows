@@ -1,0 +1,17 @@
+# Provisoire : reconstitue la branche d'une nouvelle version, puis supprime la branche d'envoi (voir envoi/assembler.py).
+name: Assembler une version
+on:
+  push:
+    branches: [envoi-3.0.6]
+    paths: [envoi/pret]
+permissions:
+  contents: write
+jobs:
+  assembler:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: python3 envoi/assembler.py envoi-3.0.6
