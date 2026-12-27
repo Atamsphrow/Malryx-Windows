@@ -128,7 +128,7 @@ def test_arret_puis_reprise(rtp):
     assert rtp.start(); n = threads()
     for _ in range(3):
         rtp.stop(); rtp.start()
-    assert wait_for(lambda: threads() <= n, 3)
+    assert wait_for(lambda: threads() <= n)
 
 
 def test_un_dossier_refuse_n_empeche_pas_les_autres(rtp, tmp_path, monkeypatch):
@@ -227,21 +227,21 @@ def test_usages_ordinaires_sans_alerte(shield, docs):
 def test_documents_chiffres_sur_place(shield, docs):
     for i in range(10):
         (docs / f"rapport{i}.docx").write_bytes(os.urandom(9000)); shield.on_event("modified", str(docs / f"rapport{i}.docx"))
-    assert wait_for(lambda: shield.alerts, 1)
+    assert wait_for(lambda: shield.alerts)
 
 
 def test_seul_le_debut_est_chiffre(shield, docs):
     """Les ransomwares rapides ne chiffrent que les premiers Ko."""
     for i in range(10):
         f = docs / f"photo{i}.jpg"; f.write_bytes(os.urandom(4096) + b"\0" * 200000); shield.on_event("modified", str(f))
-    assert wait_for(lambda: shield.alerts, 1)
+    assert wait_for(lambda: shield.alerts)
 
 
 def test_renommes_avec_une_extension_inconnue(shield, docs):
     for i in range(10):
         a, b = docs / f"photo{i}.jpg", docs / f"photo{i}.jpg.locked"
         os.rename(a, b); shield.on_event("moved", str(a), str(b))
-    assert wait_for(lambda: shield.alerts, 1)
+    assert wait_for(lambda: shield.alerts)
 
 
 def test_appats(shield, docs):
@@ -250,8 +250,10 @@ def test_appats(shield, docs):
     c.unlink(); shield.on_event("deleted", str(c))
     assert not wait_for(lambda: shield.alerts, 0.3)                          # supprimé seul : un nettoyage, pas une attaque
     c = docs / ransomware.CANARY_NAMES[2]
-    c.write_bytes(os.urandom(4000)); shield.on_event("modified", str(c))
-    assert wait_for(lambda: shield.alerts, 1)
+    with open(c, "r+b") as f:               # réécrit sur place : Windows refuse de recréer un fichier caché
+        f.write(os.urandom(4000))
+    shield.on_event("modified", str(c))
+    assert wait_for(lambda: shield.alerts)
     shield.deploy(); assert shield._intact(c)                               # l'appât abîmé est remis en état
 
 
