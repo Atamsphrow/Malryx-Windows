@@ -9,6 +9,10 @@ on:
 permissions:
   contents: write
 
+concurrency:                # un nouvel envoi sur la même branche remplace le build en cours
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: windows-2022
